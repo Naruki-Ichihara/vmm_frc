@@ -54,6 +54,9 @@ dev = [
 build = [
     "pyinstaller>=5.0",
 ]
+gpu = [
+    "cupy-cuda12x>=13.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/Naruki-Ichihara/vmm-frc"

@@ -122,6 +122,12 @@ a = Analysis(
         'PyQt5.QtCore',
         'PyQt5.QtWidgets',
         'PyQt5.QtGui',
+        # Exclude CuPy — GPU optional dependency loaded at runtime via try/except.
+        # Users install cupy-cuda12x separately; bundling it would add hundreds of MB
+        # of CUDA DLLs and still require the correct NVIDIA driver on the target machine.
+        'cupy',
+        'cupy_backends',
+        'cupyx',
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,

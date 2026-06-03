@@ -43,6 +43,49 @@ class MaterialParams:
     Vf: float = None
     fiber_diameter: float = None
 
+
+# ---------------------------------------------------------------------------
+# Shared constitutive-model kernels (power-law matrix plasticity + kinking)
+#
+# These small helpers capture the formulas that were previously duplicated
+# across the compression-strength and kink-band routines, so the constitutive
+# law lives in exactly one place.
+# ---------------------------------------------------------------------------
+
+def _shear_strain(tau, G, K, tau_y, n):
+    """Power-law plasticity shear strain: γ = τ/G + K (τ/τ_y)^n."""
+    return (tau / G) + K * (tau / tau_y) ** n
+
+
+def _secant_shear_modulus(tau, gamma, G):
+    """Secant shear modulus G_sec = τ/γ, with the γ=0 origin pinned to G."""
+    with np.errstate(divide='ignore', invalid='ignore'):
+        g_sec = tau / gamma
+    g_sec[0] = G
+    return g_sec
+
+
+def _tangent_shear_modulus(tau, G, K, tau_y, n):
+    """Tangent shear modulus G_tan = dτ/dγ = 1/(dγ/dτ), origin pinned to G."""
+    with np.errstate(divide='ignore', invalid='ignore'):
+        d_gamma_d_tau = 1 / G + K * n / tau_y * (tau / tau_y) ** (n - 1)
+        g_tan = 1 / d_gamma_d_tau
+    g_tan[0] = G
+    return g_tan
+
+
+def _axial_stress(tau, theta_rad, gamma):
+    """Axial stress σ_x = τ / (θ + γ) for a single misalignment angle."""
+    return tau / (theta_rad + gamma)
+
+
+def _axial_compliance(theta_rad, gamma, g_sec, E1, E2, nu):
+    """Axial compliance for a single misalignment angle (kinking model)."""
+    return (1 / E1
+            + (1 / E2) * (theta_rad + gamma) ** 4
+            + (1 / g_sec - 2 * nu / E1) * (theta_rad + gamma) ** 2)
+
+
 def estimate_compression_strength_from_profile(orientation_profile: np.ndarray,
                                                material_params: MaterialParams,
                                                maximum_shear_stress: float = 100.0,
@@ -97,13 +140,11 @@ def estimate_compression_strength_from_profile(orientation_profile: np.ndarray,
     n = material_params.n
 
     shear_stress_array = np.linspace(0, maximum_shear_stress, int(maximum_shear_stress/shear_stress_step_size)+1)
-    shear_strain_array = (shear_stress_array/G) + K*(shear_stress_array/tau_y)**n
+    shear_strain_array = _shear_strain(shear_stress_array, G, K, tau_y, n)
     misalignment_array = np.linspace(0, maximum_fiber_misalignment, int(maximum_fiber_misalignment/fiber_misalignment_step_size)+1)
 
     # Secant shear modulus: G_sec = τ/γ
-    with np.errstate(divide='ignore', invalid='ignore'):
-        secant_shear_modulus_array = shear_stress_array / shear_strain_array
-    secant_shear_modulus_array[0] = G
+    secant_shear_modulus_array = _secant_shear_modulus(shear_stress_array, shear_strain_array, G)
 
     logger.debug(f"Discretization: n_shear_steps={len(shear_stress_array)}, n_misalignment_steps={len(misalignment_array)}")
 
@@ -112,8 +153,9 @@ def estimate_compression_strength_from_profile(orientation_profile: np.ndarray,
     axial_compliance_matrix = np.ndarray((misalignment_array.size, shear_stress_array.size))
 
     for i, theta in enumerate(misalignment_array):
-        axial_stress_matrix[i, ...] = shear_stress_array/(np.deg2rad(theta)+shear_strain_array)
-        axial_compliance_matrix[i, ...] = 1/E1 + (1/E2)*(np.deg2rad(theta)+shear_strain_array)**4 + (1/secant_shear_modulus_array - 2*nu/E1)*(np.deg2rad(theta)+shear_strain_array)**2
+        theta_rad = np.deg2rad(theta)
+        axial_stress_matrix[i, ...] = _axial_stress(shear_stress_array, theta_rad, shear_strain_array)
+        axial_compliance_matrix[i, ...] = _axial_compliance(theta_rad, shear_strain_array, secant_shear_modulus_array, E1, E2, nu)
 
     # Replace NaN values with maximum value
     np.nan_to_num(axial_stress_matrix[0, :], copy=False)
@@ -189,15 +231,9 @@ def estimate_compression_strength_from_profile(orientation_profile: np.ndarray,
         axial_strain_array = (axial_strain_array * w_k_over_L_g +
                               superposition_axial_stress_array / E1 * (1 - w_k_over_L_g))
 
-    if not find_peaks(superposition_axial_stress_array)[0].size == 0:
-        compression_strength_index = find_peaks(superposition_axial_stress_array)[0][0]
-        compression_strength = superposition_axial_stress_array[compression_strength_index]
-        ultimate_strain = axial_strain_array[compression_strength_index]
-        logger.info(f"Compression strength (from profile) found at peak: σ_c={compression_strength:.2f} MPa, ε_ult={ultimate_strain:.4f}")
-    else:
-        compression_strength = np.max(superposition_axial_stress_array)
-        ultimate_strain = axial_strain_array[np.argmax(superposition_axial_stress_array)]
-        logger.info(f"Compression strength (from profile) at maximum: σ_c={compression_strength:.2f} MPa, ε_ult={ultimate_strain:.4f}")
+    compression_strength = np.max(superposition_axial_stress_array)
+    ultimate_strain = axial_strain_array[np.argmax(superposition_axial_stress_array)]
+    logger.info(f"Compression strength (from profile) at maximum: σ_c={compression_strength:.2f} MPa, ε_ult={ultimate_strain:.4f}")
 
     return compression_strength, ultimate_strain, superposition_axial_stress_array, axial_strain_array
 
@@ -256,13 +292,11 @@ def estimate_compression_strength(initial_misalignment: float,
     n = material_params.n
 
     shear_stress_array = np.linspace(0, maximum_shear_stress, int(maximum_shear_stress/shear_stress_step_size)+1)
-    shear_strain_array = (shear_stress_array/G) + K*(shear_stress_array/tau_y)**n
+    shear_strain_array = _shear_strain(shear_stress_array, G, K, tau_y, n)
     misalignment_array = np.linspace(0, maximum_fiber_misalignment, int(maximum_fiber_misalignment/fiber_misalignment_step_size)+1)
 
     # Secant shear modulus: G_sec = τ/γ
-    with np.errstate(divide='ignore', invalid='ignore'):
-        secant_shear_modulus_array = shear_stress_array / shear_strain_array
-    secant_shear_modulus_array[0] = G
+    secant_shear_modulus_array = _secant_shear_modulus(shear_stress_array, shear_strain_array, G)
 
     logger.debug(f"Discretization: n_shear_steps={len(shear_stress_array)}, n_misalignment_steps={len(misalignment_array)}")
 
@@ -271,8 +305,9 @@ def estimate_compression_strength(initial_misalignment: float,
     axial_compliance_matrix = np.ndarray((misalignment_array.size, shear_stress_array.size))
 
     for i, theta in enumerate(misalignment_array):
-        axial_stress_matrix[i, ...] = shear_stress_array/(np.deg2rad(theta)+shear_strain_array)
-        axial_compliance_matrix[i, ...] = 1/E1 + (1/E2)*(np.deg2rad(theta)+shear_strain_array)**4 + (1/secant_shear_modulus_array - 2*nu/E1)*(np.deg2rad(theta)+shear_strain_array)**2
+        theta_rad = np.deg2rad(theta)
+        axial_stress_matrix[i, ...] = _axial_stress(shear_stress_array, theta_rad, shear_strain_array)
+        axial_compliance_matrix[i, ...] = _axial_compliance(theta_rad, shear_strain_array, secant_shear_modulus_array, E1, E2, nu)
 
     # Replace NaN values with maximum value
     np.nan_to_num(axial_stress_matrix[0, :], copy=False)
@@ -316,32 +351,45 @@ def estimate_compression_strength(initial_misalignment: float,
     mean_value = np.deg2rad(initial_misalignment)
     std_value = np.deg2rad(standard_deviation)
 
-    # Right-side (positive misalignments)
-    probabilties_right_array = []
-    for i in range(1, len(misalignment_array)):
-        probabilty = stats.norm.cdf(np.deg2rad(misalignment_array[i]+fiber_misalignment_step_size/2), mean_value, std_value)\
-                   - stats.norm.cdf(np.deg2rad(misalignment_array[i]-fiber_misalignment_step_size/2), mean_value, std_value)
-        probabilties_right_array.append(probabilty)
-    probabilties_right_array = np.array(probabilties_right_array)
+    if standard_deviation == 0:
+        # Delta distribution: concentrate all probability at initial_misalignment
+        idx = np.argmin(np.abs(misalignment_array - initial_misalignment))
+        probabilties_right_array = np.zeros(len(misalignment_array) - 1)
+        probabilties_left_array = np.zeros(len(misalignment_array) - 1)
+        if idx == 0:
+            probabilty_center = 1.0
+        else:
+            probabilties_right_array[idx - 1] = 0.5
+            probabilties_left_array[idx - 1] = 0.5
+            probabilty_center = 0.0
+        total_probability = 1.0
+    else:
+        # Right-side (positive misalignments)
+        probabilties_right_array = []
+        for i in range(1, len(misalignment_array)):
+            probabilty = stats.norm.cdf(np.deg2rad(misalignment_array[i]+fiber_misalignment_step_size/2), mean_value, std_value)\
+                       - stats.norm.cdf(np.deg2rad(misalignment_array[i]-fiber_misalignment_step_size/2), mean_value, std_value)
+            probabilties_right_array.append(probabilty)
+        probabilties_right_array = np.array(probabilties_right_array)
 
-    # Left-side (negative misalignments)
-    probabilties_left_array = []
-    for i in range(1, len(misalignment_array)):
-        probabilty = stats.norm.cdf(np.deg2rad(-misalignment_array[i]+fiber_misalignment_step_size/2), mean_value, std_value)\
-                   - stats.norm.cdf(np.deg2rad(-misalignment_array[i]-fiber_misalignment_step_size/2), mean_value, std_value)
-        probabilties_left_array.append(probabilty)
-    probabilties_left_array = np.array(probabilties_left_array)
+        # Left-side (negative misalignments)
+        probabilties_left_array = []
+        for i in range(1, len(misalignment_array)):
+            probabilty = stats.norm.cdf(np.deg2rad(-misalignment_array[i]+fiber_misalignment_step_size/2), mean_value, std_value)\
+                       - stats.norm.cdf(np.deg2rad(-misalignment_array[i]-fiber_misalignment_step_size/2), mean_value, std_value)
+            probabilties_left_array.append(probabilty)
+        probabilties_left_array = np.array(probabilties_left_array)
 
-    # Center (near-zero misalignments)
-    probabilty_center = stats.norm.cdf(np.deg2rad(fiber_misalignment_step_size/2), mean_value, std_value)\
-                        - stats.norm.cdf(np.deg2rad(-fiber_misalignment_step_size/2), mean_value, std_value)
+        # Center (near-zero misalignments)
+        probabilty_center = stats.norm.cdf(np.deg2rad(fiber_misalignment_step_size/2), mean_value, std_value)\
+                            - stats.norm.cdf(np.deg2rad(-fiber_misalignment_step_size/2), mean_value, std_value)
 
-    total_probability = np.sum(probabilties_right_array) + np.sum(probabilties_left_array) + probabilty_center
-    logger.debug(f"Probability distribution: total_probability={total_probability:.4f}")
+        total_probability = np.sum(probabilties_right_array) + np.sum(probabilties_left_array) + probabilty_center
+        logger.debug(f"Probability distribution: total_probability={total_probability:.4f}")
 
-    if total_probability < 0.999:
-        logger.warning(f"Low total probability: {total_probability:.4f} < 0.999")
-        raise ValueError(f"The range of fiber misalignment is too small. Total probability is {total_probability} less than 1.0.\nPlease increase the range of fiber misalignment.")
+        if total_probability < 0.999:
+            logger.warning(f"Low total probability: {total_probability:.4f} < 0.999")
+            raise ValueError(f"The range of fiber misalignment is too small. Total probability is {total_probability} less than 1.0.\nPlease increase the range of fiber misalignment.")
 
     # Weighted axial stress matrix
     weighted_axial_stress_matrix_right = np.copy(axial_stress_matrix)
@@ -381,9 +429,8 @@ def estimate_compression_strength(initial_misalignment: float,
     # Log the shear strain (gamma) at 1σ misalignment angle corresponding to the CS peak
     theta_1sigma = initial_misalignment + standard_deviation
     theta_1sigma_rad = np.deg2rad(theta_1sigma)
-    axial_stress_1sigma = shear_stress_array / (theta_1sigma_rad + shear_strain_array)
-    axial_compliance_1sigma = (1/E1 + (1/E2)*(theta_1sigma_rad + shear_strain_array)**4
-                               + (1/secant_shear_modulus_array - 2*nu/E1)*(theta_1sigma_rad + shear_strain_array)**2)
+    axial_stress_1sigma = _axial_stress(shear_stress_array, theta_1sigma_rad, shear_strain_array)
+    axial_compliance_1sigma = _axial_compliance(theta_1sigma_rad, shear_strain_array, secant_shear_modulus_array, E1, E2, nu)
     axial_strain_1sigma = axial_stress_1sigma * axial_compliance_1sigma
     max_strain_arg = argrelmax(axial_strain_1sigma)[0]
     search_end = max_strain_arg[0] if len(max_strain_arg) > 0 else len(axial_strain_1sigma)
@@ -441,13 +488,10 @@ def compute_critical_stress(material_params: MaterialParams,
 
     shear_stress_array = np.linspace(0, maximum_shear_stress,
                                      int(maximum_shear_stress / shear_stress_step_size) + 1)
-    shear_strain_array = shear_stress_array / G + K * (shear_stress_array / tau_y) ** n
+    shear_strain_array = _shear_strain(shear_stress_array, G, K, tau_y, n)
 
     # Tangent shear modulus: G_tan = dτ/dγ = 1 / (dγ/dτ)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        d_gamma_d_tau = 1 / G + K * n / tau_y * (shear_stress_array / tau_y) ** (n - 1)
-        tangent_shear_modulus_array = 1 / d_gamma_d_tau
-    tangent_shear_modulus_array[0] = G
+    tangent_shear_modulus_array = _tangent_shear_modulus(shear_stress_array, G, K, tau_y, n)
 
     coefficient = (np.pi ** 2 * Vf_2D * Ef) / 12
     critical_stress_array = tangent_shear_modulus_array + coefficient * (fiber_diameter / kink_width) ** 2
@@ -523,21 +567,20 @@ def estimate_tangent_kink_width(initial_misalignment: float,
     coefficient = (np.pi ** 2 * Vf_2D * Ef) / 12
 
     shear_stress_array = np.linspace(0, maximum_shear_stress, int(maximum_shear_stress/shear_stress_step_size)+1)
-    shear_strain_array = (shear_stress_array/G) + K*(shear_stress_array/tau_y)**n
+    shear_strain_array = _shear_strain(shear_stress_array, G, K, tau_y, n)
     misalignment_array = np.linspace(0, maximum_fiber_misalignment, int(maximum_fiber_misalignment/fiber_misalignment_step_size)+1)
 
     # Secant shear modulus
-    with np.errstate(divide='ignore', invalid='ignore'):
-        secant_shear_modulus_array = shear_stress_array / shear_strain_array
-    secant_shear_modulus_array[0] = G
+    secant_shear_modulus_array = _secant_shear_modulus(shear_stress_array, shear_strain_array, G)
 
     # Matrix initialization
     axial_stress_matrix = np.ndarray((misalignment_array.size, shear_stress_array.size))
     axial_compliance_matrix = np.ndarray((misalignment_array.size, shear_stress_array.size))
 
     for i, theta in enumerate(misalignment_array):
-        axial_stress_matrix[i, ...] = shear_stress_array/(np.deg2rad(theta)+shear_strain_array)
-        axial_compliance_matrix[i, ...] = 1/E1 + (1/E2)*(np.deg2rad(theta)+shear_strain_array)**4 + (1/secant_shear_modulus_array - 2*nu/E1)*(np.deg2rad(theta)+shear_strain_array)**2
+        theta_rad = np.deg2rad(theta)
+        axial_stress_matrix[i, ...] = _axial_stress(shear_stress_array, theta_rad, shear_strain_array)
+        axial_compliance_matrix[i, ...] = _axial_compliance(theta_rad, shear_strain_array, secant_shear_modulus_array, E1, E2, nu)
 
     np.nan_to_num(axial_stress_matrix[0, :], copy=False)
     axial_stress_matrix[0, 0] = np.max(axial_stress_matrix[0, :])
@@ -545,10 +588,7 @@ def estimate_tangent_kink_width(initial_misalignment: float,
     axial_strain_matrix = axial_stress_matrix*axial_compliance_matrix
 
     # Tangent shear modulus
-    with np.errstate(divide='ignore', invalid='ignore'):
-        d_gamma_d_tau = 1/G + K * n / tau_y * (shear_stress_array / tau_y) ** (n - 1)
-        tangent_shear_modulus_array = 1 / d_gamma_d_tau
-    tangent_shear_modulus_array[0] = G
+    tangent_shear_modulus_array = _tangent_shear_modulus(shear_stress_array, G, K, tau_y, n)
 
     # G_tan matrix for ε-space interpolation
     g_tan_matrix = np.tile(tangent_shear_modulus_array, (misalignment_array.size, 1))
@@ -668,9 +708,8 @@ def estimate_tangent_kink_width(initial_misalignment: float,
     # Shear strain at kink onset for θ = mean + 1σ
     theta_1sigma = initial_misalignment + standard_deviation
     theta_1sigma_rad = np.deg2rad(theta_1sigma)
-    axial_stress_1sigma = shear_stress_array / (theta_1sigma_rad + shear_strain_array)
-    axial_compliance_1sigma = (1/E1 + (1/E2)*(theta_1sigma_rad + shear_strain_array)**4
-                               + (1/secant_shear_modulus_array - 2*nu/E1)*(theta_1sigma_rad + shear_strain_array)**2)
+    axial_stress_1sigma = _axial_stress(shear_stress_array, theta_1sigma_rad, shear_strain_array)
+    axial_compliance_1sigma = _axial_compliance(theta_1sigma_rad, shear_strain_array, secant_shear_modulus_array, E1, E2, nu)
     axial_strain_1sigma = axial_stress_1sigma * axial_compliance_1sigma
     max_strain_arg = argrelmax(axial_strain_1sigma)[0]
     search_end = max_strain_arg[0] if len(max_strain_arg) > 0 else len(axial_strain_1sigma)

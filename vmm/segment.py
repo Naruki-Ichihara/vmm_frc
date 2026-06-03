@@ -305,9 +305,14 @@ def compute_vf_map_3d(
     return result
 
 
-def threshold_otsu(image: np.ndarray) -> Tuple[np.ndarray, float]:
+def segment_otsu(image: np.ndarray) -> Tuple[np.ndarray, float]:
     """
     Apply Otsu's thresholding to segment fiber and matrix.
+
+    Note:
+        Named ``segment_otsu`` (not ``threshold_otsu``) to avoid colliding with
+        ``skimage.filters.threshold_otsu``, which returns only the scalar
+        threshold. ``threshold_otsu`` is kept below as a backward-compatible alias.
 
     Args:
         image: Grayscale image or volume.
@@ -325,6 +330,11 @@ def threshold_otsu(image: np.ndarray) -> Tuple[np.ndarray, float]:
     logger.info(f"Otsu threshold computed: threshold={threshold:.2f}, fiber_fraction={np.mean(binary):.3f}")
 
     return binary, threshold
+
+
+# Backward-compatible alias (collides in name only with skimage's threshold_otsu;
+# prefer segment_otsu in new code).
+threshold_otsu = segment_otsu
 
 
 def threshold_percentile(

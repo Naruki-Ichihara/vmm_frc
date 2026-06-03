@@ -6,38 +6,19 @@ from skimage.measure import label, regionprops
 from scipy import ndimage
 import pandas as pd
 from typing import Optional, Tuple, Union, List, Dict
+from vmm._tensor_core import min_eigenvector
+from vmm.io import drop_edges_3D  # re-exported for backward compatibility
 from vmm.logger import get_logger
 
 logger = get_logger()
 
-def drop_edges_3D(width: int, volume: np.ndarray) -> np.ndarray:
-    """
-    Remove edge pixels from all sides of a 3D volume to eliminate boundary artifacts.
-    
-    This function crops the volume by removing 'width' pixels from each face,
-    effectively reducing each dimension by 2*width pixels.
 
-    Args:
-        width: Number of pixels to remove from each edge (must be positive).
-        volume: Input 3D array with shape (depth, height, width).
-
-    Returns:
-        Cropped 3D volume with shape (depth-2*width, height-2*width, width-2*width).
-        
-    Raises:
-        ValueError: If width is larger than half of any volume dimension.
-        
-    Example:
-        >>> vol = np.random.rand(100, 200, 200)
-        >>> cropped = drop_edges_3D(10, vol)
-        >>> print(cropped.shape)  # (80, 180, 180)
-    """
-    return volume[width:volume.shape[0]-width, width:volume.shape[1]-width, width:volume.shape[2]-width]
-
-def compute_structure_tensor(volume: np.ndarray, noise_scale: int, mode: str = 'nearest') -> np.ndarray:
+def compute_structure_tensor(
+    volume: np.ndarray, noise_scale: int, mode: str = "nearest"
+) -> np.ndarray:
     """
     Compute 3D structure tensor for fiber orientation analysis using gradient-based methods.
-    
+
     The structure tensor is a symmetric 3x3 matrix field that captures local orientation
     information in 3D volumes. Each voxel gets a tensor describing the predominant
     direction of intensity gradients in its neighborhood.
@@ -54,10 +35,10 @@ def compute_structure_tensor(volume: np.ndarray, noise_scale: int, mode: str = '
         Structure tensor array with shape (6, depth, height, width).
         Components represent the upper triangular part of the symmetric 3x3 tensor:
         [T_xx, T_xy, T_xz, T_yy, T_yz, T_zz] where T_ij = ∇I_i * ∇I_j.
-    
+
     Raises:
         ValueError: If the input volume is not exactly 3D.
-        
+
     Note:
         Uses float32 precision for memory efficiency in large volume processing.
     """
@@ -66,7 +47,7 @@ def compute_structure_tensor(volume: np.ndarray, noise_scale: int, mode: str = '
 
     logger.info(f"Computing structure tensor: volume shape={volume.shape}, noise_scale={noise_scale}")
 
-    tensor_list = structure_tensor(volume, sigma=noise_scale, mode=mode)
+    tensor_list = structure_tensor(volume.astype(np.float32, copy=False), sigma=noise_scale, mode=mode)
     tensors = np.empty((6, *tensor_list[0].shape), dtype=np.float32)
     for i, tensor in enumerate(tensor_list):
         tensors[i] = tensor
@@ -87,36 +68,17 @@ def _orientation_function(structureTensor: np.ndarray) -> Tuple[np.ndarray, np.n
         tilt_d0: arctan2(v_d0, v_axial) - tilt angle in d0-axial plane (degrees)
         tilt_d1: arctan2(v_d1, v_axial) - tilt angle in d1-axial plane (degrees)
     """
-    # Structure tensor component indices: 0=axial, 1=d1, 2=d0
-    symmetricComponents3d = [[0, 0], [0, 1], [0, 2], [1, 1], [1, 2], [2, 2]]
-
     tilt_d0 = np.zeros(structureTensor.shape[1:], dtype="<f4")
     tilt_d1 = np.zeros(structureTensor.shape[1:], dtype="<f4")
 
     for a in numba.prange(0, structureTensor.shape[1]):
         for i1 in range(0, structureTensor.shape[2]):
             for i0 in range(0, structureTensor.shape[3]):
-                structureTensorLocal = np.empty((3, 3), dtype="<f4")
-                for n, (i, j) in enumerate(symmetricComponents3d):
-                    structureTensorLocal[i, j] = structureTensor[n, a, i1, i0]
-                    if i != j:
-                        structureTensorLocal[j, i] = structureTensor[n, a, i1, i0]
-
-                w, v = np.linalg.eig(structureTensorLocal)
-                m = np.argmin(w)
-
-                # Eigenvector for minimum eigenvalue (fiber direction)
-                # Components: [v_axial, v_d1, v_d0] matching input array axis order
-                eigenvec = v[:, m]
-                v_axial = eigenvec[0]
-                v_d1 = eigenvec[1]
-                v_d0 = eigenvec[2]
-
-                # Normalize sign: make axial component positive for consistent orientation
-                if v_axial < 0:
-                    v_axial = -v_axial
-                    v_d1 = -v_d1
-                    v_d0 = -v_d0
+                v_axial, v_d1, v_d0, _, _ = min_eigenvector(
+                    structureTensor[0, a, i1, i0], structureTensor[1, a, i1, i0],
+                    structureTensor[2, a, i1, i0], structureTensor[3, a, i1, i0],
+                    structureTensor[4, a, i1, i0], structureTensor[5, a, i1, i0],
+                )
 
                 # Compute tilt angles
                 # tilt_d0: angle from axial in d0-axial plane
@@ -142,9 +104,6 @@ def _orientation_function_reference(structureTensor: np.ndarray, reference_vecto
     Returns:
         angle: Angle from reference vector in degrees (0-180).
     """
-    # Structure tensor component indices: 0=axial, 1=d1, 2=d0
-    symmetricComponents3d = [[0, 0], [0, 1], [0, 2], [1, 1], [1, 2], [2, 2]]
-
     angle = np.zeros(structureTensor.shape[1:], dtype="<f4")
     # Copy reference vector to ensure correct dtype
     ref_vec = np.empty(3, dtype="<f4")
@@ -155,25 +114,14 @@ def _orientation_function_reference(structureTensor: np.ndarray, reference_vecto
     for a in numba.prange(0, structureTensor.shape[1]):
         for i1 in range(0, structureTensor.shape[2]):
             for i0 in range(0, structureTensor.shape[3]):
-                structureTensorLocal = np.empty((3, 3), dtype="<f4")
-                for n, (i, j) in enumerate(symmetricComponents3d):
-                    structureTensorLocal[i, j] = structureTensor[n, a, i1, i0]
-                    if i != j:
-                        structureTensorLocal[j, i] = structureTensor[n, a, i1, i0]
-
-                w, v = np.linalg.eig(structureTensorLocal)
-                m = np.argmin(w)
-
-                # Eigenvector for minimum eigenvalue (fiber direction)
-                # Components: [v_axial, v_d1, v_d0] matching input array axis order
-                eigenvec = v[:, m]
-
-                # Normalize sign: make axial component positive for consistent orientation
-                if eigenvec[0] < 0:
-                    eigenvec = -eigenvec
+                v_axial, v_d1, v_d0, _, _ = min_eigenvector(
+                    structureTensor[0, a, i1, i0], structureTensor[1, a, i1, i0],
+                    structureTensor[2, a, i1, i0], structureTensor[3, a, i1, i0],
+                    structureTensor[4, a, i1, i0], structureTensor[5, a, i1, i0],
+                )
 
                 # Clip dot product to [-1, 1] to avoid NaN from numerical errors
-                dot_product = np.dot(eigenvec, ref_vec)
+                dot_product = v_axial * ref_vec[0] + v_d1 * ref_vec[1] + v_d0 * ref_vec[2]
                 if dot_product > 1.0:
                     dot_product = 1.0
                 elif dot_product < -1.0:
@@ -190,8 +138,6 @@ def _compute_eigenvectors(structureTensor: np.ndarray) -> Tuple[np.ndarray, np.n
 
     Returns eigenvectors and their sum for average calculation.
     """
-    symmetricComponents3d = [[0, 0], [0, 1], [0, 2], [1, 1], [1, 2], [2, 2]]
-
     shape = structureTensor.shape[1:]
     eigenvectors = np.empty((shape[0], shape[1], shape[2], 3), dtype="<f4")
     # Per-slice sums for parallel reduction
@@ -201,26 +147,19 @@ def _compute_eigenvectors(structureTensor: np.ndarray) -> Tuple[np.ndarray, np.n
         local_sum = np.zeros(3, dtype="<f8")
         for i1 in range(shape[1]):
             for i0 in range(shape[2]):
-                structureTensorLocal = np.empty((3, 3), dtype="<f4")
-                for n, (i, j) in enumerate(symmetricComponents3d):
-                    structureTensorLocal[i, j] = structureTensor[n, a, i1, i0]
-                    if i != j:
-                        structureTensorLocal[j, i] = structureTensor[n, a, i1, i0]
+                v_axial, v_d1, v_d0, _, _ = min_eigenvector(
+                    structureTensor[0, a, i1, i0], structureTensor[1, a, i1, i0],
+                    structureTensor[2, a, i1, i0], structureTensor[3, a, i1, i0],
+                    structureTensor[4, a, i1, i0], structureTensor[5, a, i1, i0],
+                )
 
-                w, v = np.linalg.eig(structureTensorLocal)
-                m = np.argmin(w)
-                eigenvec = v[:, m]
+                eigenvectors[a, i1, i0, 0] = v_axial
+                eigenvectors[a, i1, i0, 1] = v_d1
+                eigenvectors[a, i1, i0, 2] = v_d0
 
-                if eigenvec[0] < 0:
-                    eigenvec = -eigenvec
-
-                eigenvectors[a, i1, i0, 0] = eigenvec[0]
-                eigenvectors[a, i1, i0, 1] = eigenvec[1]
-                eigenvectors[a, i1, i0, 2] = eigenvec[2]
-
-                local_sum[0] += eigenvec[0]
-                local_sum[1] += eigenvec[1]
-                local_sum[2] += eigenvec[2]
+                local_sum[0] += v_axial
+                local_sum[1] += v_d1
+                local_sum[2] += v_d0
 
         slice_sums[a, 0] = local_sum[0]
         slice_sums[a, 1] = local_sum[1]
@@ -298,7 +237,7 @@ def _orientation_function_reference_with_average(
 
 def compute_orientation(
     structure_tensor: np.ndarray,
-    reference_vector: Optional[Union[List[float], str]] = None
+    reference_vector: Optional[Union[List[float], str]] = None,
 ) -> Union[Tuple[np.ndarray, np.ndarray], np.ndarray, Tuple[np.ndarray, np.ndarray]]:
     """
     Extract fiber orientation angles from structure tensor using eigenvalue decomposition.
@@ -339,7 +278,7 @@ def compute_orientation(
             - computed_reference_vector: The computed average direction as [axial, d1, d0].
 
     Note:
-        Uses JIT compilation for performance.
+        Uses Numba JIT compilation for performance.
         Eigenvector signs are normalized (axial component made positive) for consistent orientation.
     """
     if reference_vector is None:
@@ -353,9 +292,10 @@ def compute_orientation(
     elif reference_vector == "average":
         logger.info("Computing orientation function with average reference vector")
         logger.debug(f"Structure tensor shape: {structure_tensor.shape}")
-        # Compute average direction and angles in a single pass
         angle, avg_direction = _orientation_function_reference_with_average(structure_tensor)
-        logger.info(f"Computed average direction: [{avg_direction[0]:.4f}, {avg_direction[1]:.4f}, {avg_direction[2]:.4f}]")
+        logger.info(
+            f"Computed average direction: [{avg_direction[0]:.4f}, {avg_direction[1]:.4f}, {avg_direction[2]:.4f}]"
+        )
         logger.info(f"Orientation computed: angle shape={angle.shape}")
         logger.debug(f"Angle range: [{np.min(angle):.2f}, {np.max(angle):.2f}] degrees")
         return angle, avg_direction
@@ -587,14 +527,17 @@ def compute_local_void_fraction(
         >>> local_vf = compute_local_void_fraction(void_mask, window_size=30)
         >>> hot_spots = local_vf > 0.1  # Regions with >10% local void content
     """
-    void_float = void_mask.astype(np.float64)
+    # The local-fraction computation (box / Gaussian averaging of a binary mask
+    # followed by clipping to [0, 1]) is identical to estimate_local_vf with the
+    # void mask treated as the "fiber" label. Delegate to avoid duplicating it.
+    from vmm.segment import estimate_local_vf
 
-    if gaussian_sigma is not None:
-        local_vf = ndimage.gaussian_filter(void_float, sigma=gaussian_sigma)
-    else:
-        local_vf = ndimage.uniform_filter(void_float, size=window_size, mode='nearest')
-
-    return np.clip(local_vf, 0.0, 1.0)
+    return estimate_local_vf(
+        void_mask.astype(np.uint8),
+        fiber_label=1,
+        window_size=window_size,
+        gaussian_sigma=gaussian_sigma,
+    )
 
 
 def analyze_void_distribution(

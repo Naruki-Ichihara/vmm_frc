@@ -53,13 +53,19 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
+[Components]
+Name: "main"; Description: "VMM-FRC Application (required)"; Types: full compact custom; Flags: fixed
+Name: "gpu"; Description: "GPU Support (NVIDIA CUDA 12) — requires Python in system PATH and ~400 MB download after install"; Types: full; ExtraDiskSpaceRequired: 419430400
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "quicklaunchicon"; Description: "{cm:CreateQuickLaunchIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked; OnlyBelowVersion: 6.1; Check: not IsAdminInstallMode
 
 [Files]
 ; Main application files from PyInstaller output
-Source: "dist\VMM-FRC\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\VMM-FRC\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: main
+; GPU support helper script (always included so users can run it later)
+Source: "enable_gpu.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: main
 
 [Icons]
 Name: "{group}\{#MyAppFullName}"; Filename: "{app}\{#MyAppExeName}"
@@ -68,6 +74,10 @@ Name: "{autodesktop}\{#MyAppFullName}"; Filename: "{app}\{#MyAppExeName}"; Tasks
 Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\{#MyAppFullName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: quicklaunchicon
 
 [Run]
+; Install CuPy GPU support if the user selected that component
+Filename: "{app}\enable_gpu.bat"; Description: "Install GPU support now (cupy-cuda12x)"; \
+    Flags: postinstall skipifsilent shellexec waituntilterminated; Components: gpu
+; Launch the application
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppFullName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]

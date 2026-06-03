@@ -622,7 +622,130 @@ def _normalize_hist_to_probability(n, patches):
     return n
 
 
-class HistogramPanel(QWidget):
+class _BaseHistogramPanel(QWidget):
+    """Shared behaviour for histogram side-panels.
+
+    Holds the CSV-export routine that was previously duplicated between
+    ``HistogramPanel`` and ``ModellingHistogramPanel``. Subclasses build their
+    own layout (``initUI``) and populate ``self.histogram_data`` /
+    ``self.statistics_data`` / ``self.current_config`` when plotting.
+    """
+
+    # Subclasses override these to keep their original, user-facing wording.
+    CSV_SUBTITLE = 'Generated from VMM-FRC Analysis'
+    CSV_EMPTY_MESSAGE = "Histogram data is empty.\nPlease plot a histogram first."
+
+    def exportToCSV(self):
+        """Export histogram data and statistics to CSV."""
+        if not self.histogram_data:
+            QMessageBox.warning(self, "No Data", "No histogram data to export.\nPlease plot a histogram first.")
+            return
+
+        # Check data validity
+        valid_data = False
+        for key, hist_data in self.histogram_data.items():
+            if hist_data.get('data') is not None and len(hist_data.get('data', [])) > 0:
+                valid_data = True
+                break
+
+        if not valid_data:
+            QMessageBox.warning(self, "No Data", self.CSV_EMPTY_MESSAGE)
+            return
+
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Export Histogram Data", "",
+            "CSV Files (*.csv);;All Files (*)"
+        )
+
+        if not filename:
+            return
+
+        # Automatically add .csv extension if not present
+        if not filename.lower().endswith('.csv'):
+            filename += '.csv'
+
+        try:
+            import csv
+            with open(filename, 'w', newline='') as csvfile:
+                writer = csv.writer(csvfile)
+
+                # Write header
+                writer.writerow(['Orientation Histogram Data Export'])
+                writer.writerow([self.CSV_SUBTITLE])
+                writer.writerow([])
+
+                # Write configuration info
+                if hasattr(self, 'current_config') and self.current_config:
+                    config = self.current_config
+                    writer.writerow(['Configuration:'])
+                    if 'bins' in config:
+                        writer.writerow(['Bins:', config['bins']])
+                    if 'range' in config:
+                        writer.writerow(['Range:', f"{config['range'][0]:.2f} to {config['range'][1]:.2f}"])
+                    writer.writerow([])
+
+                # Write statistics summary
+                writer.writerow(['Statistical Summary:'])
+                writer.writerow(['Orientation', 'Mean (degrees)', 'Std Dev (degrees)', 'CV (%)'])
+
+                for orientation_name in self.statistics_data:
+                    stats = self.statistics_data[orientation_name]
+                    writer.writerow([
+                        orientation_name,
+                        f"{stats['mean']:.2f}",
+                        f"{stats['std']:.2f}",
+                        f"{stats['cv']:.2f}"
+                    ])
+                writer.writerow([])
+
+                # Detect if density mode was used
+                use_density = False
+                if hasattr(self, 'current_config'):
+                    use_density = self.current_config.get('use_density', False)
+
+                # Write histogram data for each orientation
+                for orientation_name in self.histogram_data:
+                    hist_data = self.histogram_data[orientation_name]
+
+                    writer.writerow([f'{orientation_name} Orientation Histogram:'])
+                    value_label = 'Fraction' if use_density else 'Count'
+                    writer.writerow(['Bin Center (degrees)', value_label])
+
+                    # Calculate bin centers
+                    bins = hist_data['bins']
+                    counts = hist_data['counts']
+                    bin_centers = (bins[:-1] + bins[1:]) / 2
+
+                    for center, count in zip(bin_centers, counts):
+                        if use_density:
+                            writer.writerow([f"{center:.2f}", f"{count:.6f}"])
+                        else:
+                            writer.writerow([f"{center:.2f}", int(count)])
+                    writer.writerow([])
+
+                    # Write raw data summary
+                    writer.writerow([f'{orientation_name} Raw Data Summary:'])
+                    data = hist_data['data']
+                    writer.writerow(['Total Points:', len(data)])
+                    writer.writerow(['Min Value:', f"{np.min(data):.2f}"])
+                    writer.writerow(['Max Value:', f"{np.max(data):.2f}"])
+                    writer.writerow(['25th Percentile:', f"{np.percentile(data, 25):.2f}"])
+                    writer.writerow(['Median:', f"{np.median(data):.2f}"])
+                    writer.writerow(['75th Percentile:', f"{np.percentile(data, 75):.2f}"])
+                    writer.writerow([])
+
+            QMessageBox.information(self, "Export Successful",
+                                  f"Histogram data exported to:\n{filename}")
+
+        except Exception as e:
+            QMessageBox.critical(self, "Export Error",
+                               f"Failed to export data:\n{str(e)}")
+
+
+class HistogramPanel(_BaseHistogramPanel):
+    CSV_SUBTITLE = 'Generated from VMM-FRC Analysis'
+    CSV_EMPTY_MESSAGE = "Histogram data is empty.\nPlease ensure orientation data exists for the selected ROI."
+
     def __init__(self):
         super().__init__()
         self.figure = Figure(figsize=(3, 4), facecolor=COLORS['bg_primary'])
@@ -1031,165 +1154,6 @@ class HistogramPanel(QWidget):
         self.figure.tight_layout()
         self.canvas.draw()
 
-    def plotTrajectoryHistogram(self, config, angle_data):
-        """Plot trajectory angle histogram based on configuration."""
-        self.figure.clear()
-
-        # Clear stored data for export
-        self.histogram_data = {}
-        self.statistics_data = {}
-        self.current_config = config
-
-        # Update title
-        self.title_label.setText("Fiber Trajectory Angle Histogram")
-
-        # Determine number of subplots needed
-        plots_needed = sum([
-            config['angles'].get('tilt', False) and angle_data.get('tilt') is not None,
-            config['angles'].get('azimuth', False) and angle_data.get('azimuth') is not None
-        ])
-
-        if plots_needed == 0:
-            self.stats_text.setText("No angle data available for selected options.")
-            return
-
-        # Create subplots
-        axes = []
-        for i in range(plots_needed):
-            ax = self.figure.add_subplot(plots_needed, 1, i+1)
-            axes.append(ax)
-
-        # Plot counter
-        plot_idx = 0
-        stats_text = "Fiber Trajectory Statistical Analysis:\n" + "="*40 + "\n\n"
-
-        # Plot Tilt d0 histogram (d0-axial plane angle)
-        if config['angles'].get('tilt', False) and angle_data.get('tilt') is not None:
-            data = angle_data['tilt']
-            if len(data) > 0:
-                ax = axes[plot_idx]
-                data_flat = np.array(data).flatten()
-                # Remove NaN values
-                data_flat = data_flat[~np.isnan(data_flat)]
-
-                if len(data_flat) > 0:
-                    # Determine range
-                    if config['auto_range']:
-                        hist_range = (np.min(data_flat), np.max(data_flat))
-                    else:
-                        hist_range = config['range']
-
-                    # Plot histogram
-                    n, bins, patches = ax.hist(data_flat, bins=config['bins'],
-                                              range=hist_range, color='green',
-                                              alpha=0.7, edgecolor='black')
-
-                    ax.set_title('Tilt d0', fontsize=12)
-                    ax.set_xlabel('Angle (degrees)', fontsize=10)
-                    ax.set_ylabel('Frequency', fontsize=10)
-                    ax.grid(True, alpha=0.3)
-
-                    # Calculate statistics
-                    mean_val = np.mean(data_flat)
-                    std_val = np.std(data_flat)
-                    cv_val = (std_val / mean_val * 100) if mean_val != 0 else 0
-
-                    # Store data for export
-                    self.histogram_data['Tilt_d0'] = {
-                        'data': data_flat,
-                        'bins': bins,
-                        'counts': n
-                    }
-                    self.statistics_data['Tilt_d0'] = {
-                        'mean': mean_val,
-                        'std': std_val,
-                        'cv': cv_val
-                    }
-
-                    stats_text += "Tilt d0:\n"
-                    stats_text += f"  N: {len(data_flat)}\n"
-                    if config['statistics']['mean']:
-                        ax.axvline(mean_val, color='red', linestyle='--', linewidth=1.5, label=f'Mean: {mean_val:.2f}°')
-                        stats_text += f"  Mean: {mean_val:.2f}°\n"
-                    if config['statistics']['std']:
-                        stats_text += f"  Std Dev: {std_val:.2f}°\n"
-                    if config['statistics']['cv']:
-                        stats_text += f"  CV: {cv_val:.2f}%\n"
-                    stats_text += f"  Range: [{np.min(data_flat):.2f}°, {np.max(data_flat):.2f}°]\n"
-
-                    if config['statistics']['mean']:
-                        ax.legend(fontsize=9)
-
-                    stats_text += "\n"
-                    plot_idx += 1
-
-        # Plot Tilt d1 histogram (d1-axial plane angle)
-        if config['angles'].get('azimuth', False) and angle_data.get('azimuth') is not None:
-            data = angle_data['azimuth']
-            if len(data) > 0:
-                ax = axes[plot_idx]
-                data_flat = np.array(data).flatten()
-                # Remove NaN values
-                data_flat = data_flat[~np.isnan(data_flat)]
-
-                if len(data_flat) > 0:
-                    # Determine range
-                    if config['auto_range']:
-                        hist_range = (np.min(data_flat), np.max(data_flat))
-                    else:
-                        hist_range = (-90, 90)  # Tilt d1 range
-
-                    # Plot histogram
-                    n, bins, patches = ax.hist(data_flat, bins=config['bins'],
-                                              range=hist_range, color='orange',
-                                              alpha=0.7, edgecolor='black')
-
-                    ax.set_title('Tilt d1', fontsize=12)
-                    ax.set_xlabel('Angle (degrees)', fontsize=10)
-                    ax.set_ylabel('Frequency', fontsize=10)
-                    ax.grid(True, alpha=0.3)
-
-                    # Calculate statistics
-                    mean_val = np.mean(data_flat)
-                    std_val = np.std(data_flat)
-                    cv_val = (std_val / abs(mean_val) * 100) if mean_val != 0 else 0
-
-                    # Store data for export
-                    self.histogram_data['Tilt_d1'] = {
-                        'data': data_flat,
-                        'bins': bins,
-                        'counts': n
-                    }
-                    self.statistics_data['Tilt_d1'] = {
-                        'mean': mean_val,
-                        'std': std_val,
-                        'cv': cv_val
-                    }
-
-                    stats_text += "Tilt d1:\n"
-                    stats_text += f"  N: {len(data_flat)}\n"
-                    if config['statistics']['mean']:
-                        ax.axvline(mean_val, color='red', linestyle='--', linewidth=1.5, label=f'Mean: {mean_val:.2f}°')
-                        stats_text += f"  Mean: {mean_val:.2f}°\n"
-                    if config['statistics']['std']:
-                        stats_text += f"  Std Dev: {std_val:.2f}°\n"
-                    if config['statistics']['cv']:
-                        stats_text += f"  CV: {cv_val:.2f}%\n"
-                    stats_text += f"  Range: [{np.min(data_flat):.2f}°, {np.max(data_flat):.2f}°]\n"
-
-                    if config['statistics']['mean']:
-                        ax.legend(fontsize=9)
-
-                    stats_text += "\n"
-                    plot_idx += 1
-
-        # Update statistics text
-        self.stats_text.setText(stats_text)
-
-        # Adjust layout
-        self.figure.tight_layout()
-        self.canvas.draw()
-
     def hidePanel(self):
         """Hide the histogram panel"""
         # Find the main window
@@ -1197,114 +1161,12 @@ class HistogramPanel(QWidget):
         if hasattr(main_window, 'hideHistogramPanel'):
             main_window.hideHistogramPanel()
 
-    def exportToCSV(self):
-        """Export histogram data and statistics to CSV"""
-        if not self.histogram_data:
-            QMessageBox.warning(self, "No Data", "No histogram data to export.\nPlease plot a histogram first.")
-            return
 
-        # Debug: Check data validity
-        valid_data = False
-        for key, hist_data in self.histogram_data.items():
-            if hist_data.get('data') is not None and len(hist_data.get('data', [])) > 0:
-                valid_data = True
-                break
-
-        if not valid_data:
-            QMessageBox.warning(self, "No Data", "Histogram data is empty.\nPlease ensure orientation data exists for the selected ROI.")
-            return
-
-        # Get save file name
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "Export Histogram Data", "", "CSV Files (*.csv)"
-        )
-
-        if not filename:
-            return
-
-        # Automatically add .csv extension if not present
-        if not filename.lower().endswith('.csv'):
-            filename += '.csv'
-
-        try:
-            import csv
-
-            with open(filename, 'w', newline='') as csvfile:
-                writer = csv.writer(csvfile)
-
-                # Write header
-                writer.writerow(['Orientation Histogram Data Export'])
-                writer.writerow(['Generated from VMM-FRC Analysis'])
-                writer.writerow([])
-
-                # Write configuration info
-                if hasattr(self, 'current_config'):
-                    config = self.current_config
-                    writer.writerow(['Configuration:'])
-                    writer.writerow(['Bins:', config['bins']])
-                    writer.writerow(['Range:', f"{config['range'][0]:.2f} to {config['range'][1]:.2f}"])
-                    writer.writerow([])
-
-                # Write statistics summary
-                writer.writerow(['Statistical Summary:'])
-                writer.writerow(['Orientation', 'Mean (degrees)', 'Std Dev (degrees)', 'CV (%)'])
-
-                for orientation_name in self.statistics_data:
-                    stats = self.statistics_data[orientation_name]
-                    writer.writerow([
-                        orientation_name,
-                        f"{stats['mean']:.2f}",
-                        f"{stats['std']:.2f}",
-                        f"{stats['cv']:.2f}"
-                    ])
-                writer.writerow([])
-
-                # Detect if density mode was used
-                use_density = False
-                if hasattr(self, 'current_config'):
-                    use_density = self.current_config.get('use_density', False)
-
-                # Write histogram data for each orientation
-                for orientation_name in self.histogram_data:
-                    hist_data = self.histogram_data[orientation_name]
-
-                    writer.writerow([f'{orientation_name} Orientation Histogram:'])
-                    value_label = 'Fraction' if use_density else 'Count'
-                    writer.writerow(['Bin Center (degrees)', value_label])
-
-                    # Calculate bin centers
-                    bins = hist_data['bins']
-                    counts = hist_data['counts']
-                    bin_centers = (bins[:-1] + bins[1:]) / 2
-
-                    for center, count in zip(bin_centers, counts):
-                        if use_density:
-                            writer.writerow([f"{center:.2f}", f"{count:.6f}"])
-                        else:
-                            writer.writerow([f"{center:.2f}", int(count)])
-                    writer.writerow([])
-
-                    # Write raw data summary
-                    writer.writerow([f'{orientation_name} Raw Data Summary:'])
-                    data = hist_data['data']
-                    writer.writerow(['Total Points:', len(data)])
-                    writer.writerow(['Min Value:', f"{np.min(data):.2f}"])
-                    writer.writerow(['Max Value:', f"{np.max(data):.2f}"])
-                    writer.writerow(['25th Percentile:', f"{np.percentile(data, 25):.2f}"])
-                    writer.writerow(['Median:', f"{np.median(data):.2f}"])
-                    writer.writerow(['75th Percentile:', f"{np.percentile(data, 75):.2f}"])
-                    writer.writerow([])
-
-            QMessageBox.information(self, "Export Successful",
-                                  f"Histogram data exported to:\n{filename}")
-
-        except Exception as e:
-            QMessageBox.critical(self, "Export Error",
-                               f"Failed to export data:\n{str(e)}")
-
-
-class ModellingHistogramPanel(QWidget):
+class ModellingHistogramPanel(_BaseHistogramPanel):
     """Histogram panel for Modelling tab - displays fiber trajectory angle histograms (vertical layout)."""
+    CSV_SUBTITLE = 'Generated from VMM-FRC Fiber Trajectory Analysis'
+    CSV_EMPTY_MESSAGE = "Histogram data is empty.\nPlease ensure trajectory data exists."
+
     def __init__(self):
         super().__init__()
         self.figure = Figure(figsize=(3, 4))
@@ -1375,7 +1237,6 @@ class ModellingHistogramPanel(QWidget):
             config['angles'].get('tilt', False) and angle_data.get('tilt') is not None,
             config['angles'].get('azimuth', False) and angle_data.get('azimuth') is not None,
             config['angles'].get('true_azimuth', False) and angle_data.get('true_azimuth') is not None,
-            config['angles'].get('geometric', False) and angle_data.get('geometric') is not None
         ])
 
         if plots_needed == 0:
@@ -1410,6 +1271,15 @@ class ModellingHistogramPanel(QWidget):
                 hist_range = (np.min(data_flat), np.max(data_flat))
             else:
                 hist_range = config['range']
+
+            # Guard against a degenerate range (min == max), where the values
+            # collapse to a (near-)constant; without padding, matplotlib draws
+            # zero-width bars and the plot looks empty.
+            lo, hi = hist_range
+            if not (hi > lo):
+                pad = abs(lo) * 0.01 if lo != 0 else 0.5
+                lo, hi = lo - pad, hi + pad
+            hist_range = (lo, hi)
 
             n, bins, patches = ax.hist(data_flat, bins=config['bins'],
                                       range=hist_range, color=color,
@@ -1467,10 +1337,6 @@ class ModellingHistogramPanel(QWidget):
         if config['angles'].get('true_azimuth', False) and angle_data.get('true_azimuth') is not None:
             plot_angle_histogram(angle_data['true_azimuth'], 'Azimuth', 'purple', 'Azimuth')
 
-        # Plot Geometric misalignment histogram
-        if config['angles'].get('geometric', False) and angle_data.get('geometric') is not None:
-            plot_angle_histogram(angle_data['geometric'], 'Misalignment (geometric)', 'steelblue', 'Geometric')
-
         self.stats_text.setText(stats_text)
         self.figure.tight_layout()
         self.canvas.draw()
@@ -1478,112 +1344,6 @@ class ModellingHistogramPanel(QWidget):
     def hidePanel(self):
         """Hide the histogram panel."""
         self.setVisible(False)
-
-    def exportToCSV(self):
-        """Export histogram data and statistics to CSV."""
-        if not self.histogram_data:
-            QMessageBox.warning(self, "No Data", "No histogram data to export.\nPlease plot a histogram first.")
-            return
-
-        # Check data validity
-        valid_data = False
-        for key, hist_data in self.histogram_data.items():
-            if hist_data.get('data') is not None and len(hist_data.get('data', [])) > 0:
-                valid_data = True
-                break
-
-        if not valid_data:
-            QMessageBox.warning(self, "No Data", "Histogram data is empty.\nPlease ensure trajectory data exists.")
-            return
-
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "Export Histogram Data", "",
-            "CSV Files (*.csv);;All Files (*)"
-        )
-
-        if not filename:
-            return
-
-        # Automatically add .csv extension if not present
-        if not filename.lower().endswith('.csv'):
-            filename += '.csv'
-
-        try:
-            import csv
-            with open(filename, 'w', newline='') as csvfile:
-                writer = csv.writer(csvfile)
-
-                # Write header
-                writer.writerow(['Orientation Histogram Data Export'])
-                writer.writerow(['Generated from VMM-FRC Fiber Trajectory Analysis'])
-                writer.writerow([])
-
-                # Write configuration info
-                if hasattr(self, 'current_config') and self.current_config:
-                    config = self.current_config
-                    writer.writerow(['Configuration:'])
-                    if 'bins' in config:
-                        writer.writerow(['Bins:', config['bins']])
-                    if 'range' in config:
-                        writer.writerow(['Range:', f"{config['range'][0]:.2f} to {config['range'][1]:.2f}"])
-                    writer.writerow([])
-
-                # Write statistics summary
-                writer.writerow(['Statistical Summary:'])
-                writer.writerow(['Orientation', 'Mean (degrees)', 'Std Dev (degrees)', 'CV (%)'])
-
-                for orientation_name in self.statistics_data:
-                    stats = self.statistics_data[orientation_name]
-                    writer.writerow([
-                        orientation_name,
-                        f"{stats['mean']:.2f}",
-                        f"{stats['std']:.2f}",
-                        f"{stats['cv']:.2f}"
-                    ])
-                writer.writerow([])
-
-                # Detect if density mode was used
-                use_density = False
-                if hasattr(self, 'current_config'):
-                    use_density = self.current_config.get('use_density', False)
-
-                # Write histogram data for each orientation
-                for orientation_name in self.histogram_data:
-                    hist_data = self.histogram_data[orientation_name]
-
-                    writer.writerow([f'{orientation_name} Orientation Histogram:'])
-                    value_label = 'Fraction' if use_density else 'Count'
-                    writer.writerow(['Bin Center (degrees)', value_label])
-
-                    # Calculate bin centers
-                    bins = hist_data['bins']
-                    counts = hist_data['counts']
-                    bin_centers = (bins[:-1] + bins[1:]) / 2
-
-                    for center, count in zip(bin_centers, counts):
-                        if use_density:
-                            writer.writerow([f"{center:.2f}", f"{count:.6f}"])
-                        else:
-                            writer.writerow([f"{center:.2f}", int(count)])
-                    writer.writerow([])
-
-                    # Write raw data summary
-                    writer.writerow([f'{orientation_name} Raw Data Summary:'])
-                    data = hist_data['data']
-                    writer.writerow(['Total Points:', len(data)])
-                    writer.writerow(['Min Value:', f"{np.min(data):.2f}"])
-                    writer.writerow(['Max Value:', f"{np.max(data):.2f}"])
-                    writer.writerow(['25th Percentile:', f"{np.percentile(data, 25):.2f}"])
-                    writer.writerow(['Median:', f"{np.median(data):.2f}"])
-                    writer.writerow(['75th Percentile:', f"{np.percentile(data, 75):.2f}"])
-                    writer.writerow([])
-
-            QMessageBox.information(self, "Export Successful",
-                                  f"Histogram data exported to:\n{filename}")
-
-        except Exception as e:
-            QMessageBox.critical(self, "Export Error",
-                               f"Failed to export data:\n{str(e)}")
 
 
 class Viewer2D(QWidget):
@@ -5761,9 +5521,8 @@ class VisualizationTab(QWidget):
         # Check if we have any data
         has_tilt = angle_data.get('tilt') is not None and len(angle_data['tilt']) > 0
         has_azimuth = angle_data.get('azimuth') is not None and len(angle_data['azimuth']) > 0
-        has_geometric = angle_data.get('geometric') is not None and len(angle_data['geometric']) > 0
 
-        if not has_tilt and not has_azimuth and not has_geometric:
+        if not has_tilt and not has_azimuth:
             QMessageBox.warning(self, "No Data", "No trajectory angle data available.\n\nPlease generate fiber trajectory first.")
             return
 
@@ -5778,13 +5537,9 @@ class VisualizationTab(QWidget):
             'tilt': [],           # Tilt d0 (d0-axial plane angle)
             'azimuth': [],        # Tilt d1 (d1-axial plane angle)
             'true_azimuth': [],   # True azimuth: arctan2(v_d1, v_d0) without sign correction
-            'geometric': []       # Geometric misalignment from coordinate differences
         }
 
         collected = False
-        use_geometric = config.get('angle_source') == 'geometric'
-        voxel_axial = config.get('voxel_size_axial', 1.0)
-        voxel_lateral = config.get('voxel_size_lateral', 1.0)
 
         def collect_from_trajectory(traj):
             """Helper to collect angles from a trajectory object."""
@@ -5792,43 +5547,25 @@ class VisualizationTab(QWidget):
             if not traj:
                 return
 
-            if use_geometric:
-                # Compute angles from coordinate differences
-                angles = traj.compute_geometric_misalignment(
-                    voxel_size_axial=voxel_axial,
-                    voxel_size_lateral=voxel_lateral)
-                if len(angles) > 0:
-                    angle_data['geometric'].extend(angles.tolist())
-                    collected = True
-            else:
-                # Structure Tensor based angles
-                if hasattr(traj, 'tilt_xz') and traj.tilt_xz:
-                    for slice_tilt_xz in traj.tilt_xz:
-                        if slice_tilt_xz is not None:
-                            arr = np.array(slice_tilt_xz).flatten()
-                            angle_data['tilt'].extend(arr.tolist())
-                            collected = True
-
-                if hasattr(traj, 'tilt_yz') and traj.tilt_yz:
-                    for slice_tilt_yz in traj.tilt_yz:
-                        if slice_tilt_yz is not None:
-                            arr = np.array(slice_tilt_yz).flatten()
-                            angle_data['azimuth'].extend(arr.tolist())
-
-                if hasattr(traj, 'azimuth') and traj.azimuth:
-                    for slice_azimuth in traj.azimuth:
-                        if slice_azimuth is not None:
-                            arr = np.array(slice_azimuth).flatten()
-                            angle_data['true_azimuth'].extend(arr.tolist())
-
-                # Also collect geometric if checkbox was checked
-                if config.get('angles', {}).get('geometric', False):
-                    angles = traj.compute_geometric_misalignment(
-                        voxel_size_axial=voxel_axial,
-                        voxel_size_lateral=voxel_lateral)
-                    if len(angles) > 0:
-                        angle_data['geometric'].extend(angles.tolist())
+            # Structure Tensor based angles
+            if hasattr(traj, 'tilt_xz') and traj.tilt_xz:
+                for slice_tilt_xz in traj.tilt_xz:
+                    if slice_tilt_xz is not None:
+                        arr = np.array(slice_tilt_xz).flatten()
+                        angle_data['tilt'].extend(arr.tolist())
                         collected = True
+
+            if hasattr(traj, 'tilt_yz') and traj.tilt_yz:
+                for slice_tilt_yz in traj.tilt_yz:
+                    if slice_tilt_yz is not None:
+                        arr = np.array(slice_tilt_yz).flatten()
+                        angle_data['azimuth'].extend(arr.tolist())
+
+            if hasattr(traj, 'azimuth') and traj.azimuth:
+                for slice_azimuth in traj.azimuth:
+                    if slice_azimuth is not None:
+                        arr = np.array(slice_azimuth).flatten()
+                        angle_data['true_azimuth'].extend(arr.tolist())
 
         # Collect from ROI trajectories if specified
         if config.get('rois') and self.roi_trajectories:
@@ -5852,7 +5589,6 @@ class VisualizationTab(QWidget):
         angle_data['tilt'] = np.array(angle_data['tilt']) if angle_data['tilt'] else None
         angle_data['azimuth'] = np.array(angle_data['azimuth']) if angle_data['azimuth'] else None
         angle_data['true_azimuth'] = np.array(angle_data['true_azimuth']) if angle_data['true_azimuth'] else None
-        angle_data['geometric'] = np.array(angle_data['geometric']) if angle_data['geometric'] else None
 
         return angle_data
 
@@ -7167,7 +6903,6 @@ class AnalysisTab(QWidget):
             main_window.progress_bar.setFormat(f"Computing orientation angles{roi_label}... (2/3)")
             QApplication.processEvents()
 
-            # Use the working compute_orientation function
             tilt_d0, tilt_d1 = compute_orientation(structure_tensor)
 
             # Step 3: Compute reference orientation and trim edges
@@ -7179,11 +6914,15 @@ class AnalysisTab(QWidget):
             avg_ref_vector = None
             if use_average_reference:
                 # Use average fiber direction as reference
-                reference_orientation, avg_ref_vector = compute_orientation(structure_tensor, "average")
+                reference_orientation, avg_ref_vector = compute_orientation(
+                    structure_tensor, "average"
+                )
             else:
                 # Reference vector is always axial direction (fibers assumed to be aligned along axial)
                 reference_vector = [1, 0, 0]  # Axial direction
-                reference_orientation = compute_orientation(structure_tensor, reference_vector)
+                reference_orientation = compute_orientation(
+                    structure_tensor, reference_vector
+                )
 
             # Trim edges from all orientation volumes using noise_scale as trim width
             trim_width = noise_scale
@@ -8820,47 +8559,6 @@ class TrajectoryHistogramDialog(QDialog):
 
         layout.addWidget(roi_group)
 
-        # Angle Source Group
-        source_group = QGroupBox("Angle Source")
-        source_layout = QVBoxLayout(source_group)
-
-        from PySide6.QtWidgets import QRadioButton, QButtonGroup
-        self.angle_source_group = QButtonGroup(self)
-
-        self.radio_st = QRadioButton("Structure Tensor (tilt_xz / tilt_yz)")
-        self.radio_geom = QRadioButton("Geometric (coordinate differences)")
-
-        self.angle_source_group.addButton(self.radio_st, 0)
-        self.angle_source_group.addButton(self.radio_geom, 1)
-        self.radio_st.setChecked(True)
-
-        source_layout.addWidget(self.radio_st)
-        source_layout.addWidget(self.radio_geom)
-
-        # Voxel size inputs (for geometric mode)
-        voxel_layout = QGridLayout()
-        voxel_layout.addWidget(QLabel("Voxel size (axial):"), 0, 0)
-        self.voxel_axial_spin = QDoubleSpinBox()
-        self.voxel_axial_spin.setRange(0.001, 1000)
-        self.voxel_axial_spin.setValue(1.0)
-        self.voxel_axial_spin.setDecimals(3)
-        voxel_layout.addWidget(self.voxel_axial_spin, 0, 1)
-
-        voxel_layout.addWidget(QLabel("Voxel size (lateral):"), 1, 0)
-        self.voxel_lateral_spin = QDoubleSpinBox()
-        self.voxel_lateral_spin.setRange(0.001, 1000)
-        self.voxel_lateral_spin.setValue(1.0)
-        self.voxel_lateral_spin.setDecimals(3)
-        voxel_layout.addWidget(self.voxel_lateral_spin, 1, 1)
-
-        source_layout.addLayout(voxel_layout)
-
-        self.angle_source_group.idToggled.connect(self._onAngleSourceChanged)
-        self.voxel_axial_spin.setEnabled(False)
-        self.voxel_lateral_spin.setEnabled(False)
-
-        layout.addWidget(source_group)
-
         # Angle Type Selection Group
         angle_group = QGroupBox("Select Angle Types")
         angle_layout = QVBoxLayout(angle_group)
@@ -8876,10 +8574,6 @@ class TrajectoryHistogramDialog(QDialog):
         self.true_azimuth_check = QCheckBox("Azimuth")
         self.true_azimuth_check.setChecked(False)
         angle_layout.addWidget(self.true_azimuth_check)
-
-        self.geometric_check = QCheckBox("Misalignment (geometric)")
-        self.geometric_check.setChecked(False)
-        angle_layout.addWidget(self.geometric_check)
 
         layout.addWidget(angle_group)
 
@@ -8931,19 +8625,6 @@ class TrajectoryHistogramDialog(QDialog):
         # Initialize auto range
         self.toggleAutoRange(True)
 
-    def _onAngleSourceChanged(self, *args):
-        """Toggle voxel size inputs and angle type checkboxes based on source."""
-        is_geom = self.angle_source_group.checkedId() == 1
-        self.voxel_axial_spin.setEnabled(is_geom)
-        self.voxel_lateral_spin.setEnabled(is_geom)
-        # In geometric mode, auto-select geometric check and disable ST-based checks
-        self.tilt_check.setEnabled(not is_geom)
-        self.azimuth_check.setEnabled(not is_geom)
-        self.true_azimuth_check.setEnabled(not is_geom)
-        self.geometric_check.setEnabled(not is_geom)
-        if is_geom:
-            self.geometric_check.setChecked(True)
-
     def toggleAutoRange(self, checked):
         """Enable/disable manual range controls"""
         self.range_min_spin.setEnabled(not checked)
@@ -8961,23 +8642,17 @@ class TrajectoryHistogramDialog(QDialog):
                 else:
                     selected_rois.append(roi_name)
 
-        is_geom = self.angle_source_group.checkedId() == 1
-
         config = {
             'bins': self.bins_spin.value(),
             'range': (self.range_min_spin.value(), self.range_max_spin.value()),
             'auto_range': self.auto_range_check.isChecked(),
             'rois': selected_rois if selected_rois else None,
             'use_single_trajectory': use_single,
-            'angle_source': 'geometric' if is_geom else 'structure_tensor',
-            'voxel_size_axial': self.voxel_axial_spin.value(),
-            'voxel_size_lateral': self.voxel_lateral_spin.value(),
             'use_density': self.use_density_check.isChecked(),
             'angles': {
-                'tilt': self.tilt_check.isChecked() if not is_geom else False,
-                'azimuth': self.azimuth_check.isChecked() if not is_geom else False,
-                'true_azimuth': self.true_azimuth_check.isChecked() if not is_geom else False,
-                'geometric': True if is_geom else self.geometric_check.isChecked()
+                'tilt': self.tilt_check.isChecked(),
+                'azimuth': self.azimuth_check.isChecked(),
+                'true_azimuth': self.true_azimuth_check.isChecked(),
             },
             'statistics': {
                 'mean': self.show_mean_check.isChecked(),
@@ -10264,7 +9939,7 @@ class OrientationSettingsDialog(QDialog):
         return {
             'noise_scale': self.noise_scale_spin.value(),
             'use_average_reference': self.use_average_check.isChecked(),
-            'exclude_voids': self.exclude_voids_check.isChecked()
+            'exclude_voids': self.exclude_voids_check.isChecked(),
         }
 
 
@@ -10460,24 +10135,19 @@ class SimulationSettingsDialog(QDialog):
 
         self.radio_gaussian = QRadioButton("Gaussian (manual φ₀, σ)")
         self.radio_3d = QRadioButton("3D Orientation Data (Structure Tensor)")
-        self.radio_trajectory = QRadioButton("Fiber Trajectory (geometric)")
 
         self.orientation_source_group.addButton(self.radio_gaussian, 0)
         self.orientation_source_group.addButton(self.radio_3d, 1)
-        self.orientation_source_group.addButton(self.radio_trajectory, 2)
 
         # Set current selection
         source = self.settings.get('orientation_source', 'gaussian')
         if source == '3d' or self.settings.get('use_3d_orientation', False):
             self.radio_3d.setChecked(True)
-        elif source == 'trajectory':
-            self.radio_trajectory.setChecked(True)
         else:
             self.radio_gaussian.setChecked(True)
 
         orientation_layout.addRow(self.radio_gaussian)
         orientation_layout.addRow(self.radio_3d)
-        orientation_layout.addRow(self.radio_trajectory)
 
         self.orientation_source_group.idToggled.connect(self.onOrientationSourceChanged)
 
@@ -10493,38 +10163,6 @@ class SimulationSettingsDialog(QDialog):
             if idx >= 0:
                 self.roi_combo.setCurrentIndex(idx)
         orientation_layout.addRow("ROI:", self.roi_combo)
-
-        # Trajectory ROI selection
-        self.traj_roi_combo = QComboBox()
-        self.traj_roi_combo.addItem("All ROIs", "all")
-        # Add ROIs that have trajectories
-        if self.main_window and hasattr(self.main_window, 'modelling_tab'):
-            modelling = self.main_window.modelling_tab
-            if hasattr(modelling, 'roi_trajectories') and modelling.roi_trajectories:
-                for roi_name in modelling.roi_trajectories:
-                    self.traj_roi_combo.addItem(roi_name, roi_name)
-            if hasattr(modelling, 'fiber_trajectory') and modelling.fiber_trajectory is not None:
-                self.traj_roi_combo.addItem("Single Trajectory", "single")
-        current_traj_roi = self.settings.get('trajectory_roi', 'all')
-        idx = self.traj_roi_combo.findData(current_traj_roi)
-        if idx >= 0:
-            self.traj_roi_combo.setCurrentIndex(idx)
-        orientation_layout.addRow("Trajectory:", self.traj_roi_combo)
-
-        # Voxel size inputs for trajectory mode
-        self.voxel_axial_spin = QDoubleSpinBox()
-        self.voxel_axial_spin.setRange(0.001, 1000)
-        self.voxel_axial_spin.setValue(self.settings.get('voxel_size_axial', 1.0))
-        self.voxel_axial_spin.setDecimals(3)
-        self.voxel_axial_spin.setSingleStep(0.1)
-        orientation_layout.addRow("Voxel size (axial):", self.voxel_axial_spin)
-
-        self.voxel_lateral_spin = QDoubleSpinBox()
-        self.voxel_lateral_spin.setRange(0.001, 1000)
-        self.voxel_lateral_spin.setValue(self.settings.get('voxel_size_lateral', 1.0))
-        self.voxel_lateral_spin.setDecimals(3)
-        self.voxel_lateral_spin.setSingleStep(0.1)
-        orientation_layout.addRow("Voxel size (lateral):", self.voxel_lateral_spin)
 
         # Set initial enabled states
         self.onOrientationSourceChanged()
@@ -10646,9 +10284,6 @@ class SimulationSettingsDialog(QDialog):
         """Toggle input fields based on selected orientation source."""
         source_id = self.orientation_source_group.checkedId()
         self.roi_combo.setEnabled(source_id == 1)       # 3D orientation
-        self.traj_roi_combo.setEnabled(source_id == 2)   # Trajectory
-        self.voxel_axial_spin.setEnabled(source_id == 2)
-        self.voxel_lateral_spin.setEnabled(source_id == 2)
 
     def resetToDefaults(self):
         """Reset all values to defaults"""
@@ -10665,7 +10300,7 @@ class SimulationSettingsDialog(QDialog):
         """Return current settings"""
         use_correction = self.use_correction_check.isChecked()
         source_id = self.orientation_source_group.checkedId()
-        source_map = {0: 'gaussian', 1: '3d', 2: 'trajectory'}
+        source_map = {0: 'gaussian', 1: '3d'}
         return {
             'maximum_shear_stress': self.max_shear_spin.value(),
             'shear_stress_step_size': self.shear_step_spin.value(),
@@ -10677,9 +10312,6 @@ class SimulationSettingsDialog(QDialog):
             'orientation_source': source_map.get(source_id, 'gaussian'),
             'use_3d_orientation': source_id == 1,
             'selected_roi': self.roi_combo.currentData(),
-            'trajectory_roi': self.traj_roi_combo.currentData(),
-            'voxel_size_axial': self.voxel_axial_spin.value(),
-            'voxel_size_lateral': self.voxel_lateral_spin.value(),
         }
 
 
@@ -10821,51 +10453,6 @@ class SimulationTab(QWidget):
                     kink_width=settings.get('kink_width'),
                     gauge_length=settings.get('gauge_length')
                 )
-            elif orientation_source == 'trajectory':
-                # Compute misalignment angles from fiber trajectory coordinates
-                modelling = self.main_window.modelling_tab
-                traj_roi = settings.get('trajectory_roi', 'all')
-                voxel_axial = settings.get('voxel_size_axial', 1.0)
-                voxel_lateral = settings.get('voxel_size_lateral', 1.0)
-
-                angles = np.array([])
-                if traj_roi == 'all' and hasattr(modelling, 'roi_trajectories') and modelling.roi_trajectories:
-                    for roi_data in modelling.roi_trajectories.values():
-                        traj = roi_data.get('trajectory')
-                        if traj is not None:
-                            a = traj.compute_geometric_misalignment(
-                                voxel_size_axial=voxel_axial,
-                                voxel_size_lateral=voxel_lateral)
-                            angles = np.concatenate([angles, a])
-                elif traj_roi == 'single' and hasattr(modelling, 'fiber_trajectory') and modelling.fiber_trajectory is not None:
-                    angles = modelling.fiber_trajectory.compute_geometric_misalignment(
-                        voxel_size_axial=voxel_axial,
-                        voxel_size_lateral=voxel_lateral)
-                elif hasattr(modelling, 'roi_trajectories') and traj_roi in modelling.roi_trajectories:
-                    traj = modelling.roi_trajectories[traj_roi].get('trajectory')
-                    if traj is not None:
-                        angles = traj.compute_geometric_misalignment(
-                            voxel_size_axial=voxel_axial,
-                            voxel_size_lateral=voxel_lateral)
-
-                if len(angles) == 0:
-                    raise ValueError("No trajectory data available. Please generate fiber trajectories first.")
-
-                self.main_window.status_label.setText(
-                    f"Running simulation... ({len(angles)} angle samples from trajectories)")
-                QApplication.processEvents()
-
-                strength, strain, stress_curve, strain_array = estimate_compression_strength_from_profile(
-                    orientation_profile=angles,
-                    material_params=material,
-                    maximum_shear_stress=settings['maximum_shear_stress'],
-                    shear_stress_step_size=settings['shear_stress_step_size'],
-                    maximum_axial_strain=settings['maximum_axial_strain'],
-                    maximum_fiber_misalignment=settings['maximum_fiber_misalignment'],
-                    fiber_misalignment_step_size=settings['fiber_misalignment_step_size'],
-                    kink_width=settings.get('kink_width'),
-                    gauge_length=settings.get('gauge_length')
-                )
             else:
                 # Use manual input with Gaussian distribution
                 initial_misalignment = sim_content.initial_misalignment_spin.value()
@@ -10893,7 +10480,7 @@ class SimulationTab(QWidget):
                 case_name = f"Case {len(sim_content.ax.lines) + 1}"
             sim_content.plotStressStrain(strain_array, stress_curve, case_name)
 
-            mode_map = {'gaussian': 'Gaussian', '3d': '3D data', 'trajectory': 'Trajectory'}
+            mode_map = {'gaussian': 'Gaussian', '3d': '3D data'}
             mode = mode_map.get(orientation_source, 'Gaussian')
 
             # Store simulation result for export

@@ -8,6 +8,7 @@ orientation tensor data from CT scan analysis.
 import numpy as np
 from scipy.stats.qmc import PoissonDisk
 from scipy.spatial import KDTree
+from vmm._tensor_core import min_eigenvector
 from vmm.logger import get_logger
 
 logger = get_logger()
@@ -325,85 +326,6 @@ class FiberTrajectory:
     def get_azimuth(self) -> list:
         """Return X-Y plane azimuth angles at each trajectory step."""
         return self.azimuth.copy()
-
-    def compute_geometric_misalignment(self, voxel_size_axial=1.0, voxel_size_lateral=1.0,
-                                       slice_index=None, window=1):
-        """Compute fiber misalignment angles from trajectory coordinates.
-
-        Uses finite differences of fiber positions between consecutive slices
-        to determine the local fiber direction, then computes the misalignment
-        angle relative to the axial direction. Structure tensor is NOT used.
-
-        Args:
-            voxel_size_axial: Physical voxel size in the axial (slice) direction.
-            voxel_size_lateral: Physical voxel size in the lateral (d0, d1) direction.
-            slice_index: If specified, compute angles only at this slice.
-                         If None, compute angles at all slices.
-            window: Number of slices for the finite difference.
-                    1 = forward difference (s, s+1),
-                    >1 = central difference over 'window' slices on each side.
-
-        Returns:
-            If slice_index is None:
-                np.ndarray: 1D array of all misalignment angles in degrees.
-            If slice_index is specified:
-                np.ndarray: 1D array of misalignment angles at that slice (one per fiber).
-        """
-        if not self.fiber_trajectories:
-            return np.array([])
-
-        if slice_index is not None:
-            return self._geometric_angles_at_slice(
-                slice_index, voxel_size_axial, voxel_size_lateral, window)
-
-        # All slices
-        angles = []
-        for traj in self.fiber_trajectories:
-            if len(traj) < 2:
-                continue
-            for k in range(len(traj) - 1):
-                s_k, pos_k = traj[k]
-                s_next, pos_next = traj[k + 1]
-                delta_d0 = (pos_next[0] - pos_k[0]) * voxel_size_lateral
-                delta_d1 = (pos_next[1] - pos_k[1]) * voxel_size_lateral
-                delta_z = (s_next - s_k) * voxel_size_axial
-                if abs(delta_z) < 1e-12:
-                    continue
-                lateral = np.sqrt(delta_d0**2 + delta_d1**2)
-                theta = np.degrees(np.arctan2(lateral, abs(delta_z)))
-                angles.append(theta)
-        return np.array(angles)
-
-    def _geometric_angles_at_slice(self, slice_index, voxel_size_axial,
-                                   voxel_size_lateral, window):
-        """Compute geometric misalignment angles at a specific slice."""
-        angles = []
-        for traj in self.fiber_trajectories:
-            if len(traj) < 2:
-                continue
-            # Build slice → index lookup
-            slice_map = {s: idx for idx, (s, _) in enumerate(traj)}
-            if slice_index not in slice_map:
-                continue
-            idx = slice_map[slice_index]
-
-            # Find best backward/forward indices within window
-            idx_back = max(0, idx - window)
-            idx_fwd = min(len(traj) - 1, idx + window)
-            if idx_back == idx_fwd:
-                continue
-
-            s_back, pos_back = traj[idx_back]
-            s_fwd, pos_fwd = traj[idx_fwd]
-            delta_d0 = (pos_fwd[0] - pos_back[0]) * voxel_size_lateral
-            delta_d1 = (pos_fwd[1] - pos_back[1]) * voxel_size_lateral
-            delta_z = (s_fwd - s_back) * voxel_size_axial
-            if abs(delta_z) < 1e-12:
-                continue
-            lateral = np.sqrt(delta_d0**2 + delta_d1**2)
-            theta = np.degrees(np.arctan2(lateral, abs(delta_z)))
-            angles.append(theta)
-        return np.array(angles)
 
     def propagate(
         self,
@@ -2175,9 +2097,6 @@ def _compute_eigenvectors_numba(structure_tensor: np.ndarray) -> np.ndarray:
         Array with shape (4, axial, d1, d0): [v_d0, v_d1, v_axial, anisotropy]
         Note: Output order is [d0, d1, axial] for cross-section sampling convenience.
     """
-    # Structure tensor component indices: 0=axial, 1=d1, 2=d0
-    symmetricComponents3d = [[0, 0], [0, 1], [0, 2], [1, 1], [1, 2], [2, 2]]
-
     n_axial = structure_tensor.shape[1]
     n_d1 = structure_tensor.shape[2]
     n_d0 = structure_tensor.shape[3]
@@ -2188,38 +2107,14 @@ def _compute_eigenvectors_numba(structure_tensor: np.ndarray) -> np.ndarray:
     for a in numba.prange(n_axial):
         for i1 in range(n_d1):
             for i0 in range(n_d0):
-                # Build 3x3 symmetric tensor
-                tensor = np.empty((3, 3), dtype=np.float32)
-                for n, (i, j) in enumerate(symmetricComponents3d):
-                    tensor[i, j] = structure_tensor[n, a, i1, i0]
-                    if i != j:
-                        tensor[j, i] = structure_tensor[n, a, i1, i0]
-
-                # Eigenvalue decomposition
-                w, v = np.linalg.eig(tensor)
-
-                # Sort eigenvalues
-                sorted_idx = np.argsort(w)
-                min_idx = sorted_idx[0]
-                max_idx = sorted_idx[2]
-
-                eigenvec = v[:, min_idx]
+                v_axial, v_d1, v_d0, lambda_min, lambda_max = min_eigenvector(
+                    structure_tensor[0, a, i1, i0], structure_tensor[1, a, i1, i0],
+                    structure_tensor[2, a, i1, i0], structure_tensor[3, a, i1, i0],
+                    structure_tensor[4, a, i1, i0], structure_tensor[5, a, i1, i0],
+                )
 
                 # Compute anisotropy: (lambda_max - lambda_min) / (lambda_max + lambda_min + eps)
-                lambda_min = w[min_idx]
-                lambda_max = w[max_idx]
                 anisotropy = (lambda_max - lambda_min) / (lambda_max + lambda_min + 1e-10)
-
-                # Eigenvector components: [v_axial, v_d1, v_d0] matching structure tensor axis order
-                v_axial = eigenvec[0]
-                v_d1 = eigenvec[1]
-                v_d0 = eigenvec[2]
-
-                # Normalize sign: make the axial component positive for consistent orientation
-                if v_axial < 0:
-                    v_d0 = -v_d0
-                    v_d1 = -v_d1
-                    v_axial = -v_axial
 
                 # Output: [v_d0, v_d1, v_axial, anisotropy] for cross-section sampling
                 eigenvectors[0, a, i1, i0] = v_d0    # displacement in d0 direction
