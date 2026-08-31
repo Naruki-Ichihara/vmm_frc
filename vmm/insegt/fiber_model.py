@@ -166,17 +166,17 @@ class FiberSegmentationModel:
         probs = self.process(labels)
         return utils.segment_probabilities(probs)
 
-    def save(self, filepath):
+    def get_state(self):
         """
-        Save the model to a file.
+        Return a picklable dict capturing the full model state (no file I/O).
 
-        Args:
-            filepath: Path to save the model.
+        Used to ship the trained model to worker processes for parallel
+        slice segmentation, and as the payload for ``save``.
         """
         if self.kmtree is None:
-            raise RuntimeError("Model not built. Nothing to save.")
+            raise RuntimeError("Model not built. Nothing to serialize.")
 
-        model_data = {
+        return {
             'sigmas': self.sigmas,
             'patch_size': self.patch_size,
             'branching_factor': self.branching_factor,
@@ -194,25 +194,30 @@ class FiberSegmentationModel:
             'dict_size': self.dict_propagator.dictionary_size if self.dict_propagator else None
         }
 
+    def save(self, filepath):
+        """
+        Save the model to a file.
+
+        Args:
+            filepath: Path to save the model.
+        """
+        model_data = self.get_state()
+
         filepath = Path(filepath)
         with open(filepath, 'wb') as f:
             pickle.dump(model_data, f)
 
     @classmethod
-    def load(cls, filepath):
+    def from_state(cls, model_data):
         """
-        Load a model from a file.
+        Reconstruct a model from a state dict produced by ``get_state``.
 
         Args:
-            filepath: Path to the saved model.
+            model_data: State dict from ``get_state`` (or ``load``).
 
         Returns:
-            Loaded FiberSegmentationModel.
+            Reconstructed FiberSegmentationModel.
         """
-        filepath = Path(filepath)
-        with open(filepath, 'rb') as f:
-            model_data = pickle.load(f)
-
         # Create new model instance
         model = cls(
             sigmas=model_data['sigmas'],
@@ -248,6 +253,23 @@ class FiberSegmentationModel:
         model.is_trained = True
 
         return model
+
+    @classmethod
+    def load(cls, filepath):
+        """
+        Load a model from a file.
+
+        Args:
+            filepath: Path to the saved model.
+
+        Returns:
+            Loaded FiberSegmentationModel.
+        """
+        filepath = Path(filepath)
+        with open(filepath, 'rb') as f:
+            model_data = pickle.load(f)
+
+        return cls.from_state(model_data)
 
 
 def run_insegt_annotator(image, model=None, sigmas=[1, 2, 4], patch_size=9,

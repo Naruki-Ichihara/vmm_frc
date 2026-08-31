@@ -1503,6 +1503,22 @@ class FiberTrajectory:
 
         self._log(f"Vf map 2D shape: {vf_2d.shape}, range: [{vf_2d.min():.3f}, {vf_2d.max():.3f}]")
 
+        # Coordinate convention: the fiber points and the Vf map share the same
+        # ROI-local frame (see _get_vf_weights_for_points), so the Vf slice is
+        # indexed directly by the (x, y) sampling coordinates with NO
+        # vf_roi_bounds offset. The unpacked bounds are used only to detect a
+        # misaligned ROI: if the Vf slice does not cover the full sampling
+        # cross-section, points near the edges would clip to the boundary Vf
+        # value and silently distort the density field.
+        if vf_2d.shape != (dim0, dim1):
+            self._log(
+                f"Warning: Vf map slice {vf_2d.shape} does not match the "
+                f"sampling cross-section {(dim0, dim1)} "
+                f"(Vf ROI y[{y_min}:{y_max}], x[{x_min}:{x_max}]). Vf-based "
+                f"spacing assumes both share the same ROI-local frame; the "
+                f"density field may be misaligned for this ROI."
+            )
+
         # Calculate spacing map from Vf map using hexagonal close packing
         # For hexagonal packing:
         #   - Unit cell area = s² * √3/2 (where s is center-to-center distance)

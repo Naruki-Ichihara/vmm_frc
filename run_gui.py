@@ -18,4 +18,7 @@ else:
 from vmm.gui import main
 
 if __name__ == "__main__":
+    # Support ProcessPoolExecutor workers in frozen (PyInstaller) builds.
+    import multiprocessing
+    multiprocessing.freeze_support()
     main()

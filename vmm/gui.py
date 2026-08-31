@@ -6447,12 +6447,6 @@ class AnalysisTab(QWidget):
         QApplication.processEvents()
 
         try:
-            from scipy.ndimage import distance_transform_edt
-            from skimage.feature import peak_local_max
-            from skimage.segmentation import watershed
-            from skimage.measure import regionprops
-            import vmm.insegt.models.utils as insegt_utils
-
             # Use the model built during labeling (stored in _insegt_model)
             if not hasattr(self, '_insegt_model') or self._insegt_model is None:
                 QMessageBox.warning(self, "Error",
@@ -6466,7 +6460,12 @@ class AnalysisTab(QWidget):
             main_window.status_label.setText(f"Detecting fibers in {n_slices} slices...")
             QApplication.processEvents()
 
-            # Process all slices
+            # Process all slices. Each slice is independent given the trained
+            # model, so segmentation is parallelised across worker processes.
+            # The per-slice pipeline lives in vmm.insegt.parallel_segment so the
+            # same code serves both the parallel and the sequential fallback.
+            from vmm.insegt import parallel_segment as psg
+
             all_slice_results = {}
             total_fibers = 0
             all_diameters = []
@@ -6474,111 +6473,74 @@ class AnalysisTab(QWidget):
             # Store InSegt multi-class segmentation (1=fiber, 2=matrix, 3=void)
             insegt_segmentation_volume = np.zeros((n_slices, y_max - y_min, x_max - x_min), dtype=np.uint8)
 
+            model_state = self.insegt_model.get_state()
+            worker_settings = {
+                'process_scale': process_scale,
+                'min_diameter': self.fiber_detection_settings['min_diameter'],
+                'max_diameter': self.fiber_detection_settings['max_diameter'],
+            }
+            n_workers = self.insegt_settings.get('n_workers', psg.default_workers())
+
+            # Build per-slice tasks: ROI-cropped slice + optional polygon mask.
+            tasks = []
             for i, z in enumerate(range(z_min, z_max)):
-                main_window.progress_bar.setValue(i + 1)
-                if i % 10 == 0:
-                    main_window.status_label.setText(f"InSegt detecting: slice {i+1}/{n_slices}...")
-                    QApplication.processEvents()
-
-                # Extract slice
                 slice_image = main_window.current_volume[z, y_min:y_max, x_min:x_max]
-                orig_shape = slice_image.shape
+                poly_mask_slice = polygon_mask_3d[i] if polygon_mask_3d is not None else None
+                tasks.append((i, z, np.ascontiguousarray(slice_image), poly_mask_slice))
 
-                # Downscale for faster processing
-                if process_scale != 1.0:
-                    slice_small = cv.resize(
-                        slice_image,
-                        None,
-                        fx=process_scale,
-                        fy=process_scale,
-                        interpolation=cv.INTER_AREA
-                    )
-                else:
-                    slice_small = slice_image
-
-                # Set image and process at reduced scale
-                self.insegt_model.set_image(slice_small)
-                probs = self.insegt_model.process(self.insegt_labels)
-                segmentation_small = insegt_utils.segment_probabilities(probs)
-
-                # Upscale segmentation back to original size
-                if process_scale != 1.0:
-                    segmentation = cv.resize(
-                        segmentation_small.astype(np.uint8),
-                        (orig_shape[1], orig_shape[0]),
-                        interpolation=cv.INTER_NEAREST
-                    )
-                else:
-                    segmentation = segmentation_small
-
-                # Store full multi-class segmentation for void analysis
-                # Labels: 1=fiber, 2=matrix, 3=void
-                seg_slice = segmentation.copy()
-                if polygon_mask_3d is not None:
-                    seg_slice[~polygon_mask_3d[i]] = 0
+            def _aggregate(i, z, seg_slice, result):
+                nonlocal total_fibers
                 insegt_segmentation_volume[i] = seg_slice
+                if result is not None:
+                    all_slice_results[z] = result
+                    total_fibers += len(result['centers'])
+                    all_diameters.extend(result['diameters'].tolist())
 
-                # Fiber is class 1
-                binary = (segmentation == 1)
+            use_parallel = n_workers > 1 and n_slices > 1
+            completed = 0
 
-                # Apply polygon mask if available
-                if polygon_mask_3d is not None:
-                    slice_mask = polygon_mask_3d[i]
-                    binary = binary & slice_mask
+            if use_parallel:
+                try:
+                    from concurrent.futures import ProcessPoolExecutor, as_completed
+                    with ProcessPoolExecutor(
+                        max_workers=n_workers,
+                        initializer=psg.init_worker,
+                        initargs=(model_state, self.insegt_labels, worker_settings),
+                    ) as executor:
+                        futures = [executor.submit(psg.segment_slice, t) for t in tasks]
+                        for fut in as_completed(futures):
+                            i, z, seg_slice, result = fut.result()
+                            _aggregate(i, z, seg_slice, result)
+                            completed += 1
+                            main_window.progress_bar.setValue(completed)
+                            if completed % 10 == 0:
+                                main_window.status_label.setText(
+                                    f"InSegt detecting: {completed}/{n_slices} slices "
+                                    f"({n_workers} workers)...")
+                                QApplication.processEvents()
+                    logger.info(f"InSegt parallel segmentation done ({n_workers} workers)")
+                except Exception as pe:
+                    # Fall back to sequential on any pool/spawn failure.
+                    logger.exception(f"Parallel InSegt failed ({pe}); falling back to sequential")
+                    use_parallel = False
+                    all_slice_results = {}
+                    total_fibers = 0
+                    all_diameters = []
+                    insegt_segmentation_volume[:] = 0
+                    completed = 0
 
-                if np.sum(binary) == 0:
-                    continue
-
-                # Distance transform and watershed
-                distance = distance_transform_edt(binary)
-                min_distance = int(self.fiber_detection_settings['min_diameter'] / 2)
-
-                coords = peak_local_max(
-                    distance,
-                    min_distance=max(min_distance, 3),
-                    labels=binary,
-                    exclude_border=False
-                )
-
-                if len(coords) == 0:
-                    continue
-
-                markers = np.zeros_like(binary, dtype=np.int32)
-                for j, (y, x) in enumerate(coords):
-                    markers[y, x] = j + 1
-
-                labels_ws = watershed(-distance, markers, mask=binary)
-                props = regionprops(labels_ws)
-
-                centers = []
-                diameters = []
-                valid_labels_list = []
-
-                for prop in props:
-                    area = prop.area
-                    diameter = 2 * np.sqrt(area / np.pi)
-
-                    min_d = self.fiber_detection_settings['min_diameter']
-                    max_d = self.fiber_detection_settings['max_diameter']
-
-                    if min_d < diameter < max_d:
-                        y, x = prop.centroid
-                        centers.append([x, y])
-                        diameters.append(diameter)
-                        valid_labels_list.append(prop.label)
-
-                if len(centers) > 0:
-                    filtered_labels = np.zeros_like(labels_ws)
-                    for new_label, old_label in enumerate(valid_labels_list, start=1):
-                        filtered_labels[labels_ws == old_label] = new_label
-
-                    all_slice_results[z] = {
-                        'centers': np.array(centers),
-                        'diameters': np.array(diameters),
-                        'labels': filtered_labels
-                    }
-                    total_fibers += len(centers)
-                    all_diameters.extend(diameters)
+            if not use_parallel:
+                # Sequential path (single worker or after a parallel failure).
+                psg.init_worker(model_state, self.insegt_labels, worker_settings)
+                for t in tasks:
+                    i, z, seg_slice, result = psg.segment_slice(t)
+                    _aggregate(i, z, seg_slice, result)
+                    completed += 1
+                    main_window.progress_bar.setValue(completed)
+                    if completed % 10 == 0:
+                        main_window.status_label.setText(
+                            f"InSegt detecting: {completed}/{n_slices} slices...")
+                        QApplication.processEvents()
 
             main_window.progress_bar.setValue(n_slices + 1)
             main_window.showProgress(False)
@@ -8974,10 +8936,16 @@ class ExportDialog(QDialog):
                     results_data = []
                     for i in selected_indices:
                         data = self.simulation_data[i]
+                        crit_stress = data.get('critical_stress')
+                        crit_strain = data.get('critical_strain')
+                        kink_w = data.get('kink_width')
                         results_data.append({
                             'Case Name': data.get('case_name', f'Case {i+1}'),
                             'Compressive Strength (MPa)': data.get('strength', 0),
                             'Ultimate Strain': data.get('strain', 0),
+                            'Critical Stress (MPa)': crit_stress if crit_stress is not None else 'N/A',
+                            'Critical Strain': crit_strain if crit_strain is not None else 'N/A',
+                            'Kink Band Width': kink_w if kink_w is not None else 'N/A',
                             'Mode': data.get('mode', 'N/A')
                         })
                     df_results = pd.DataFrame(results_data)
@@ -9000,6 +8968,8 @@ class ExportDialog(QDialog):
                             'tau_y (MPa)': params.get('tau_y', 0),
                             'K': params.get('K', 0),
                             'n': params.get('n', 0),
+                            'Vf': params.get('Vf', 'N/A'),
+                            'Fiber Diameter': params.get('fiber_diameter', 'N/A'),
                             # Fiber Orientation
                             'Initial Misalignment (°)': params.get('initial_misalignment', 'N/A'),
                             'Std Deviation (°)': params.get('std_deviation', 'N/A'),
@@ -10400,9 +10370,18 @@ class SimulationTab(QWidget):
         if not self.main_window:
             return
 
-        from vmm.simulation import estimate_compression_strength, estimate_compression_strength_from_profile, MaterialParams
+        from vmm.simulation import (estimate_compression_strength,
+                                     estimate_compression_strength_from_profile,
+                                     estimate_tangent_kink_width,
+                                     estimate_tangent_kink_width_from_profile,
+                                     MaterialParams)
 
         sim_content = self.main_window.simulation_content
+
+        # Vf and fiber diameter enable the critical-point (kink band) calculation
+        vf = sim_content.vf_spin.value()
+        fiber_diameter = sim_content.fiber_diameter_spin.value()
+        has_kink = vf > 0 and fiber_diameter > 0
 
         # Get material parameters from UI
         material = MaterialParams(
@@ -10412,7 +10391,9 @@ class SimulationTab(QWidget):
             shear_modulus=sim_content.g_spin.value(),
             tau_y=sim_content.tau_y_spin.value(),
             K=sim_content.k_spin.value(),
-            n=sim_content.n_spin.value()
+            n=sim_content.n_spin.value(),
+            Vf=vf if has_kink else None,
+            fiber_diameter=fiber_diameter if has_kink else None,
         )
 
         # Get simulation settings
@@ -10424,7 +10405,13 @@ class SimulationTab(QWidget):
         self.main_window.status_label.setText("Running simulation...")
         QApplication.processEvents()
 
+        critical = None  # dict from estimate_tangent_kink_width* when has_kink
+
         try:
+            initial_misalignment = None
+            std_deviation = None
+            orientation_profile = None
+
             if orientation_source == '3d':
                 # Get orientation data from selected ROI or global data
                 if selected_roi is not None and isinstance(selected_roi, str) and selected_roi in self.main_window.viewer.rois:
@@ -10441,7 +10428,7 @@ class SimulationTab(QWidget):
                     if orientation_profile is None:
                         raise ValueError("No 3D orientation data available. Please run orientation analysis first.")
 
-                # Run simulation with measured orientation profile
+                # Base stress-strain curve from the measured profile
                 strength, strain, stress_curve, strain_array = estimate_compression_strength_from_profile(
                     orientation_profile=orientation_profile,
                     material_params=material,
@@ -10471,14 +10458,55 @@ class SimulationTab(QWidget):
                     gauge_length=settings.get('gauge_length')
                 )
 
+            # Critical point (kink band) — only when Vf and fiber diameter are given.
+            # On failure, fall back to the base curve so the run still produces output.
+            kink_note = ""
+            if has_kink:
+                try:
+                    if orientation_source == '3d':
+                        critical = estimate_tangent_kink_width_from_profile(
+                            orientation_profile=orientation_profile,
+                            material_params=material,
+                            maximum_shear_stress=settings['maximum_shear_stress'],
+                            shear_stress_step_size=settings['shear_stress_step_size'],
+                            maximum_axial_strain=settings['maximum_axial_strain'],
+                            maximum_fiber_misalignment=settings['maximum_fiber_misalignment'],
+                            fiber_misalignment_step_size=settings['fiber_misalignment_step_size'],
+                        )
+                    else:
+                        critical = estimate_tangent_kink_width(
+                            initial_misalignment=initial_misalignment,
+                            standard_deviation=std_deviation,
+                            material_params=material,
+                            maximum_shear_stress=settings['maximum_shear_stress'],
+                            shear_stress_step_size=settings['shear_stress_step_size'],
+                            maximum_axial_strain=settings['maximum_axial_strain'],
+                            maximum_fiber_misalignment=settings['maximum_fiber_misalignment'],
+                            fiber_misalignment_step_size=settings['fiber_misalignment_step_size'],
+                        )
+                    # Use the kink-model curve so the critical marker lies on the plotted line
+                    strength = critical['compression_strength']
+                    strain = critical['ultimate_strain']
+                    stress_curve = critical['axial_stress_array']
+                    strain_array = critical['axial_strain_array']
+                except ValueError as ke:
+                    critical = None
+                    kink_note = f" (kink band N/A: {ke})"
+                    logger.warning(f"Kink band calculation failed, using base curve: {ke}")
+
             # Update results
             sim_content.updateResults(strength, strain)
+            sim_content.updateCriticalResults(critical)
 
             # Get case name and plot stress-strain curve
             case_name = sim_content.case_name_edit.text().strip()
             if not case_name:
                 case_name = f"Case {len(sim_content.ax.lines) + 1}"
-            sim_content.plotStressStrain(strain_array, stress_curve, case_name)
+            critical_point = (critical['tangent_strain'], critical['tangent_stress']) if critical else None
+            critical_stress_curve = critical['critical_stress_array'] if critical else None
+            sim_content.plotStressStrain(strain_array, stress_curve, case_name,
+                                         critical=critical_point,
+                                         critical_stress_curve=critical_stress_curve)
 
             mode_map = {'gaussian': 'Gaussian', '3d': '3D data'}
             mode = mode_map.get(orientation_source, 'Gaussian')
@@ -10491,6 +10519,9 @@ class SimulationTab(QWidget):
                 'stress_array': stress_curve,
                 'strain_array': strain_array,
                 'mode': mode,
+                'critical_stress': critical['tangent_stress'] if critical else None,
+                'critical_strain': critical['tangent_strain'] if critical else None,
+                'kink_width': critical['tangent_kink_width'] if critical else None,
                 'material_params': {
                     'E1': sim_content.e1_spin.value(),
                     'E2': sim_content.e2_spin.value(),
@@ -10499,6 +10530,8 @@ class SimulationTab(QWidget):
                     'tau_y': sim_content.tau_y_spin.value(),
                     'K': sim_content.k_spin.value(),
                     'n': sim_content.n_spin.value(),
+                    'Vf': vf if has_kink else 'N/A',
+                    'fiber_diameter': fiber_diameter if has_kink else 'N/A',
                     'initial_misalignment': sim_content.initial_misalignment_spin.value() if orientation_source == 'gaussian' else 'N/A',
                     'std_deviation': sim_content.std_deviation_spin.value() if orientation_source == 'gaussian' else 'N/A'
                 },
@@ -10514,8 +10547,10 @@ class SimulationTab(QWidget):
             }
             self.simulation_results.append(result_data)
 
+            crit_text = (f", Critical = {critical['tangent_stress']:.2f} MPa @ {critical['tangent_strain']:.4f}"
+                         if critical else kink_note)
             self.main_window.status_label.setText(
-                f"Simulation complete ({mode}): Strength = {strength:.2f} MPa, Strain = {strain:.4f}"
+                f"Simulation complete ({mode}): Strength = {strength:.2f} MPa, Strain = {strain:.4f}{crit_text}"
             )
 
         except ValueError as e:
@@ -10638,6 +10673,24 @@ class SimulationContentPanel(QWidget):
         self.g_spin.setDecimals(0)
         material_layout.addRow("Shear Modulus (G):", self.g_spin)
 
+        # Fiber Volume Fraction (Vf) — required for the critical-point (kink band) calculation
+        self.vf_spin = QDoubleSpinBox()
+        self.vf_spin.setRange(0, 1.0)
+        self.vf_spin.setValue(0.6)
+        self.vf_spin.setDecimals(3)
+        self.vf_spin.setSingleStep(0.01)
+        self.vf_spin.setToolTip("Fiber volume fraction (0–1). Required for the critical-point (kink band) calculation. Set 0 to disable.")
+        material_layout.addRow("Fiber Volume Fraction (Vf):", self.vf_spin)
+
+        # Fiber Diameter — the computed kink band width is reported in the same unit
+        self.fiber_diameter_spin = QDoubleSpinBox()
+        self.fiber_diameter_spin.setRange(0, 1000)
+        self.fiber_diameter_spin.setValue(7.0)
+        self.fiber_diameter_spin.setSuffix(" μm")
+        self.fiber_diameter_spin.setDecimals(2)
+        self.fiber_diameter_spin.setToolTip("Fiber diameter. Required for the critical-point (kink band) calculation. Set 0 to disable.")
+        material_layout.addRow("Fiber Diameter:", self.fiber_diameter_spin)
+
         left_layout.addWidget(material_group)
 
         # Plasticity Parameters Group
@@ -10715,6 +10768,18 @@ class SimulationContentPanel(QWidget):
         self.strain_label.setStyleSheet(f"font-weight: bold; color: {COLORS['accent_info']};")
         results_layout.addRow("Ultimate Strain:", self.strain_label)
 
+        self.critical_stress_label = QLabel("--")
+        self.critical_stress_label.setStyleSheet(f"font-weight: bold; color: #e07b00;")
+        results_layout.addRow("Critical Stress:", self.critical_stress_label)
+
+        self.critical_strain_label = QLabel("--")
+        self.critical_strain_label.setStyleSheet(f"font-weight: bold; color: #e07b00;")
+        results_layout.addRow("Critical Strain:", self.critical_strain_label)
+
+        self.kink_width_label = QLabel("--")
+        self.kink_width_label.setStyleSheet(f"font-weight: bold; color: #e07b00;")
+        results_layout.addRow("Kink Band Width:", self.kink_width_label)
+
         left_layout.addWidget(results_group)
         left_layout.addStretch()
 
@@ -10758,11 +10823,63 @@ class SimulationContentPanel(QWidget):
         self.strength_label.setText(f"{strength:.2f} MPa")
         self.strain_label.setText(f"{strain:.4f}")
 
-    def plotStressStrain(self, strain_array, stress_curve, case_name=None):
-        """Add stress-strain curve to the plot with case name as legend"""
+    def updateCriticalResults(self, critical):
+        """Update the critical-point (kink band) result labels.
+
+        ``critical`` is the dict from estimate_tangent_kink_width*, or None when
+        the kink-band calculation was not performed (no Vf / fiber diameter).
+        """
+        if critical is None:
+            self.critical_stress_label.setText("--")
+            self.critical_strain_label.setText("--")
+            self.kink_width_label.setText("--")
+            return
+        self.critical_stress_label.setText(f"{critical['tangent_stress']:.2f} MPa")
+        self.critical_strain_label.setText(f"{critical['tangent_strain']:.4f}")
+        self.kink_width_label.setText(f"{critical['tangent_kink_width']:.3f} μm")
+
+    def plotStressStrain(self, strain_array, stress_curve, case_name=None, critical=None,
+                         critical_stress_curve=None):
+        """Add stress-strain curve to the plot with case name as legend.
+
+        If ``critical`` is a (strain, stress) tuple, the σ_x curve is drawn solid
+        up to the critical (kink-onset) point and dashed afterwards, with a marker
+        at the critical point. If ``critical_stress_curve`` (the σ_cr array over
+        ``strain_array``) is given, it is overlaid as a dotted line.
+        """
+        strain_array = np.asarray(strain_array)
+        stress_curve = np.asarray(stress_curve)
         # Plot with case name as label
         label = case_name if case_name else f"Case {len(self.ax.lines) + 1}"
-        self.ax.plot(strain_array, stress_curve, linewidth=2, label=label)
+
+        if critical is not None:
+            c_strain, c_stress = critical
+            # Split index at the critical strain (inclusive on the solid side)
+            split = int(np.searchsorted(strain_array, c_strain, side='right'))
+            split = max(1, min(split, len(strain_array)))
+            line, = self.ax.plot(strain_array[:split], stress_curve[:split],
+                                 linewidth=2, label=label)
+            color = line.get_color()
+            if split < len(strain_array):
+                self.ax.plot(strain_array[split - 1:], stress_curve[split - 1:],
+                             linewidth=2, linestyle='--', color=color)
+            # σ_cr (critical kinking stress) curve
+            if critical_stress_curve is not None:
+                self.ax.plot(strain_array, np.asarray(critical_stress_curve),
+                             linewidth=1.5, linestyle=':', color=color,
+                             label=f'{label} (σ_cr)')
+            self.ax.plot([c_strain], [c_stress], marker='o', color=color,
+                         markersize=8, markeredgecolor='black', zorder=5)
+        else:
+            self.ax.plot(strain_array, stress_curve, linewidth=2, label=label)
+
+        # Track the σ_x range so the (much larger) σ_cr curve does not blow up
+        # the y-axis. σ_cr is informative only where it approaches σ_x.
+        if len(stress_curve):
+            self._ss_ymax = max(getattr(self, '_ss_ymax', 0.0), float(np.nanmax(stress_curve)))
+        if critical_stress_curve is not None and getattr(self, '_ss_ymax', 0.0) > 0:
+            self.ax.set_ylim(top=self._ss_ymax * 1.15)
+
         # Maintain white background styling
         self.ax.set_facecolor('white')
         self.ax.set_xlabel('Strain', color='black')
@@ -10778,6 +10895,7 @@ class SimulationContentPanel(QWidget):
 
     def clearGraph(self):
         """Clear all curves from the graph"""
+        self._ss_ymax = 0.0
         self.ax.clear()
         # Maintain white background styling
         self.ax.set_facecolor('white')
@@ -12418,6 +12536,11 @@ class VMMMainWindow(QMainWindow):
         dialog.exec()
 
 def main():
+    # Required so child processes spawned by ProcessPoolExecutor (used for
+    # parallel InSegt segmentation) do not re-launch the GUI in frozen builds.
+    import multiprocessing
+    multiprocessing.freeze_support()
+
     from vmm.splash import SplashScreen
     from vmm.theme import get_stylesheet, apply_mpl_theme
     import traceback
