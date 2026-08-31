@@ -1,11 +1,9 @@
 import numpy as np
 from scipy.interpolate import interp1d
-from scipy.integrate import simpson
-from scipy.optimize import brentq
 from scipy.signal import argrelmax, argrelmin, find_peaks
 import scipy.stats as stats
 from dataclasses import dataclass
-from typing import Callable, Tuple
+from typing import Tuple
 from vmm.logger import get_logger
 
 logger = get_logger()
@@ -732,281 +730,168 @@ def estimate_tangent_kink_width(initial_misalignment: float,
     }
 
 
-@dataclass
-class BendingAnalysisResult:
-    """Results from three-point bending analysis."""
-
-    # Input parameters
-    h: float  # Beam height (mm)
-    L: float  # Span length (mm)
-    b: float  # Beam width (mm)
-
-    # Analysis arrays
-    displacement: np.ndarray  # Bending displacement (mm)
-    moment: np.ndarray  # Bending moment (N*mm)
-    reaction_force: np.ndarray  # Reaction force at supports (N)
-    neutral_axis: np.ndarray  # Neutral axis position (mm)
-
-    # 2D arrays: (z_position, load_step)
-    z_array: np.ndarray  # Through-thickness z coordinates (mm)
-    strain_arrays: np.ndarray  # Strain distribution
-    stress_arrays: np.ndarray  # Stress distribution (MPa)
-
-    # JIS bending stress-strain
-    jis_bending_strain: np.ndarray  # Surface strain
-    jis_bending_stress: np.ndarray  # Bending stress (MPa)
-
-    # Peak values
-    flexural_strength: float  # Maximum bending stress (MPa)
-    strain_at_flexural_strength: float  # Strain at flexural strength
-
-
-def create_stress_strain_interpolator(
-    kink_result: dict,
-    material_params: MaterialParams,
-    interpolation_kind: str = 'linear',
-    tensile_alpha: float = 0.0,
-) -> Callable:
+def estimate_tangent_kink_width_from_profile(orientation_profile: np.ndarray,
+                                             material_params: MaterialParams,
+                                             maximum_shear_stress: float = 100.0,
+                                             shear_stress_step_size: float = 0.1,
+                                             maximum_axial_strain: float = 0.02,
+                                             maximum_fiber_misalignment: float = 20,
+                                             fiber_misalignment_step_size: float = 0.1) -> dict:
     """
-    Create a stress-strain interpolation function from estimate_tangent_kink_width result.
+    Estimate the tangent kink band width from a measured fiber orientation profile.
 
-    Uses the stress-strain curve from kink band analysis to create an interpolation
-    function that maps strain values to stress values.
+    Profile-based counterpart of :func:`estimate_tangent_kink_width`. The
+    misalignment probability weights come from the histogram of the measured
+    angles (instead of an assumed Gaussian distribution); everything else —
+    the constitutive model, the ε-space superposition, the expected tangent
+    modulus E[G_tan] and the tangent (kink-onset) condition — is identical.
 
     Args:
-        kink_result: Dict returned by estimate_tangent_kink_width.
-        material_params: Material properties for the composite.
-        interpolation_kind: Type of interpolation ('linear', 'cubic', 'quadratic', etc.).
-        tensile_alpha: Nonlinearity parameter for tensile stiffening due to
-            carbon fiber crystallite re-orientation. The tensile stress is computed as
-            sigma = E1 * (1 + alpha * epsilon) * epsilon, where epsilon is the
-            tensile strain. Typical value for T700-class PAN fibers is ~7.
-            Set to 0 for linear elastic tension (default).
+        orientation_profile: Array of measured fiber misalignment angles (degrees).
+        material_params: Material properties (must include Vf and fiber_diameter).
+        maximum_shear_stress: Upper bound for shear stress discretization (MPa).
+        shear_stress_step_size: Resolution for shear stress discretization (MPa).
+        maximum_axial_strain: Maximum compressive strain for analysis.
+        maximum_fiber_misalignment: Upper bound for misalignment range (degrees).
+        fiber_misalignment_step_size: Angular resolution (degrees).
 
     Returns:
-        A function that takes a strain array and returns the corresponding stress array.
+        dict with the same keys as :func:`estimate_tangent_kink_width`.
+
+    Raises:
+        ValueError: If Vf/fiber_diameter are missing, the profile range is too
+            small (< 99.9% probability mass), or σ_x never exceeds E[G_tan].
     """
-    # Use stress-strain arrays from kink band result
-    stress_array = kink_result["axial_stress_array"]
-    strain_array = kink_result["axial_strain_array"]
+    if material_params.Vf is None or material_params.fiber_diameter is None:
+        raise ValueError("MaterialParams must include Vf and fiber_diameter for kink band analysis.")
+
+    logger.info(f"Estimating tangent kink width from profile: shape={orientation_profile.shape}")
 
     E1 = material_params.longitudinal_modulus
+    E2 = material_params.transverse_modulus
+    nu = material_params.poisson_ratio
+    G = material_params.shear_modulus
+    tau_y = material_params.tau_y
+    K = material_params.K
+    n = material_params.n
+    Vf = material_params.Vf
+    fiber_diameter = material_params.fiber_diameter
 
-    # Create interpolation function from kink band curve directly
-    interpolator = interp1d(
-        strain_array,
-        stress_array,
-        kind=interpolation_kind,
-        bounds_error=False,
-        fill_value=(stress_array[0], stress_array[-1])
-    )
+    # Derived parameters
+    tm = fiber_diameter * (np.sqrt(np.pi / (2 * np.sqrt(3) * Vf)) - 1)
+    Vf_2D = fiber_diameter / (fiber_diameter + tm)
+    Ef = E1 / Vf
+    coefficient = (np.pi ** 2 * Vf_2D * Ef) / 12
 
-    def get_stress_from_strain(strain_input: np.ndarray) -> np.ndarray:
-        """
-        Compute stress values from strain input.
+    shear_stress_array = np.linspace(0, maximum_shear_stress, int(maximum_shear_stress/shear_stress_step_size)+1)
+    shear_strain_array = _shear_strain(shear_stress_array, G, K, tau_y, n)
+    misalignment_array = np.linspace(0, maximum_fiber_misalignment, int(maximum_fiber_misalignment/fiber_misalignment_step_size)+1)
 
-        For tensile strain (positive), uses nonlinear stiffening model:
-            sigma = E1 * (1 + alpha * epsilon) * epsilon
-        where alpha accounts for crystallite re-orientation in PAN-based carbon fibers.
-        When alpha=0, this reduces to linear elastic (sigma = E1 * epsilon).
+    secant_shear_modulus_array = _secant_shear_modulus(shear_stress_array, shear_strain_array, G)
 
-        For compressive strain (negative), uses the interpolated compression curve.
+    axial_stress_matrix = np.ndarray((misalignment_array.size, shear_stress_array.size))
+    axial_compliance_matrix = np.ndarray((misalignment_array.size, shear_stress_array.size))
+    for i, theta in enumerate(misalignment_array):
+        theta_rad = np.deg2rad(theta)
+        axial_stress_matrix[i, ...] = _axial_stress(shear_stress_array, theta_rad, shear_strain_array)
+        axial_compliance_matrix[i, ...] = _axial_compliance(theta_rad, shear_strain_array, secant_shear_modulus_array, E1, E2, nu)
 
-        Args:
-            strain_input: Array of strain values (positive = tension, negative = compression).
+    np.nan_to_num(axial_stress_matrix[0, :], copy=False)
+    axial_stress_matrix[0, 0] = np.max(axial_stress_matrix[0, :])
+    axial_strain_matrix = axial_stress_matrix*axial_compliance_matrix
 
-        Returns:
-            Array of corresponding stress values (MPa).
-        """
-        strain_input = np.asarray(strain_input)
-        stress_output = np.zeros_like(strain_input, dtype=float)
+    tangent_shear_modulus_array = _tangent_shear_modulus(shear_stress_array, G, K, tau_y, n)
+    g_tan_matrix = np.tile(tangent_shear_modulus_array, (misalignment_array.size, 1))
 
-        # Tensile region (positive strain): nonlinear stiffening
-        tensile_mask = strain_input >= 0
-        eps_t = strain_input[tensile_mask]
-        stress_output[tensile_mask] = E1 * (1.0 + tensile_alpha * eps_t) * eps_t
+    # ε-space interpolation (zero misalignment)
+    maximum_axial_stress_value = np.max(axial_stress_matrix[0, :])
+    maximum_axial_strain_value = axial_strain_matrix[0, np.argmax(axial_stress_matrix[0, :])]
+    interpolation_function = interp1d(np.array([0, maximum_axial_strain_value]), np.array([0, maximum_axial_stress_value]), kind='linear', bounds_error=False, fill_value="extrapolate")
+    g_tan_interp_function = interp1d(np.array([0, maximum_axial_strain_value]), np.array([G, g_tan_matrix[0, np.argmax(axial_stress_matrix[0, :])]]), kind='linear', bounds_error=False, fill_value="extrapolate")
+    constant_interval_strain_array = np.linspace(0, maximum_axial_strain, shear_stress_array.size)
+    constant_interval_stress_array = interpolation_function(constant_interval_strain_array)
+    axial_strain_matrix[0, :] = constant_interval_strain_array
+    axial_stress_matrix[0, :] = constant_interval_stress_array
+    g_tan_matrix[0, :] = g_tan_interp_function(constant_interval_strain_array)
 
-        # Compressive region (negative strain): use interpolated compression curve
-        compressive_mask = strain_input < 0
-        abs_strain = -strain_input[compressive_mask]
-        comp_stress = interpolator(abs_strain)
-
-        stress_output[compressive_mask] = -comp_stress
-
-        return stress_output
-
-    return get_stress_from_strain
-
-
-def find_neutral_axis_from_stress(
-    z_array: np.ndarray,
-    curvature: float,
-    stress_func: Callable,
-    z_neutral_prev: float | None = None,
-    bracket_halfwidth: float | None = None,
-) -> float:
-    """
-    Find neutral axis position from stress equilibrium condition.
-
-    Search for z_n such that integral of sigma(z) dz = 0 using Simpson's rule.
-
-    When the constitutive law sigma(eps) has a softening branch, the equilibrium
-    can admit multiple roots for a given curvature. To track the physically
-    correct branch continuously across an incremental analysis, pass the previous
-    step's neutral axis as ``z_neutral_prev``; the solver will first attempt a
-    narrow bracket around it and fall back to a full-range search only if needed.
-
-    Args:
-        z_array: Array of z coordinates
-        curvature: Curvature kappa
-        stress_func: Function that computes stress from strain
-        z_neutral_prev: Optional previous-step neutral axis used as a continuation
-            seed. When provided, a narrow bracket around this value is tried first.
-        bracket_halfwidth: Half-width of the narrow bracket around
-            ``z_neutral_prev``. Defaults to 10% of the z-array span.
-
-    Returns:
-        z_neutral: Neutral axis position
-    """
-    z_min, z_max = z_array[0], z_array[-1]
-    dz = z_array[1] - z_array[0]
-
-    def force_residual(z_n):
-        strain = (z_array - z_n) * curvature
-        stress = stress_func(strain)
-        axial_force = simpson(stress, x=z_array)
-        return axial_force
-
-    if z_neutral_prev is not None:
-        if bracket_halfwidth is None:
-            bracket_halfwidth = 0.1 * (z_max - z_min)
-        lo = max(z_min + dz, z_neutral_prev - bracket_halfwidth)
-        hi = min(z_max - dz, z_neutral_prev + bracket_halfwidth)
-        if lo < hi:
-            try:
-                return brentq(force_residual, lo, hi)
-            except ValueError:
-                pass  # fall back to full-range search
-
-    try:
-        z_neutral = brentq(force_residual, z_min + dz, z_max - dz)
-    except ValueError as e:
-        raise ValueError(
-            f"Failed to find neutral axis position. "
-            f"Force residual has no sign change in range [{z_min + dz:.4f}, {z_max - dz:.4f}]. "
-            f"Original error: {e}"
-        )
-
-    return z_neutral
-
-
-def analyze_three_point_bending(
-    h: float,
-    L: float,
-    b: float,
-    stress_func: Callable,
-    failure_strain: float,
-    disp_step_size: float = 0.1,
-    z_step_size: float = 0.1,
-    bending_mode: str = '3-point',
-    load_span_ratio: float = 0.5,
-) -> BendingAnalysisResult:
-    """
-    Bending analysis with moving neutral axis (3-point or 4-point).
-
-    Performs incremental bending analysis where the neutral axis position
-    is calculated from stress equilibrium at each load step.
-
-    Args:
-        h: Beam height (mm)
-        L: Span length (mm)
-        b: Beam width (mm)
-        stress_func: Function that returns stress (MPa) given strain
-        failure_strain: Maximum compressive strain (absolute value)
-        disp_step_size: Displacement increment (mm)
-        z_step_size: Through-thickness discretization (mm)
-        bending_mode: '3-point' or '4-point' bending
-        load_span_ratio: For 4-point bending, ratio of inner span to outer span (default 0.5)
-
-    Returns:
-        BendingAnalysisResult: Complete analysis results
-    """
-    if bending_mode not in ['3-point', '4-point']:
-        raise ValueError(f"Invalid bending_mode: {bending_mode}. Must be '3-point' or '4-point'.")
-    # Through-thickness discretization
-    z_array = np.linspace(-h / 2, h / 2, int(h // z_step_size) + 1)
-
-    # Calculate geometry-dependent parameters
-    if bending_mode == '3-point':
-        curvature_coeff = 12.0 / L**2
-    else:  # 4-point bending
-        a = L * (1 - load_span_ratio) / 2
-        curvature_coeff = 24.0 / (3 * L**2 - 4 * a**2)
-
-    # Maximum displacement at failure strain
-    max_disp = failure_strain / (0.5 * h * curvature_coeff)
-
-    n_steps = int(max_disp // disp_step_size) + 1
-
-    # Storage arrays
-    bending_disp = np.zeros(n_steps)
-    moment_array = np.zeros(n_steps)
-    strain_arrays = np.zeros((len(z_array), n_steps))
-    stress_arrays = np.zeros((len(z_array), n_steps))
-    neutral_axis_array = np.zeros(n_steps)
-
-    # Incremental analysis loop
-    for step in range(n_steps):
-        delta = step * disp_step_size
-        bending_disp[step] = delta
-
-        curvature = curvature_coeff * delta
-
-        if step == 0 or curvature < 1e-12:
-            z_neutral = 0.0
-            strain_profile = np.zeros_like(z_array)
-            stress_profile = np.zeros_like(z_array)
+    # ε-space interpolation (non-zero misalignment)
+    for i in range(1, len(misalignment_array)):
+        maximum_argment = argrelmax(axial_strain_matrix[i, :])[0]
+        minimum_argment = argrelmin(axial_strain_matrix[i, :])[0]
+        if len(maximum_argment) == 0:
+            interpolation_function = interp1d(axial_strain_matrix[i, :], axial_stress_matrix[i, :], kind='linear', bounds_error=False, fill_value="extrapolate")
+            g_tan_interp_function = interp1d(axial_strain_matrix[i, :], g_tan_matrix[i, :], kind='linear', bounds_error=False, fill_value="extrapolate")
+            constant_interval_strain_array = np.linspace(0, maximum_axial_strain, shear_stress_array.size)
+            constant_interval_stress_array = interpolation_function(constant_interval_strain_array)
+            axial_strain_matrix[i, :] = constant_interval_strain_array
+            axial_stress_matrix[i, :] = constant_interval_stress_array
+            g_tan_matrix[i, :] = g_tan_interp_function(constant_interval_strain_array)
         else:
-            z_neutral = find_neutral_axis_from_stress(z_array, curvature, stress_func)
-            strain_profile = (z_array - z_neutral) * curvature
-            stress_profile = stress_func(strain_profile)
+            interpolation_function_left = interp1d(axial_strain_matrix[i, :maximum_argment[0]], axial_stress_matrix[i, :maximum_argment[0]], kind='linear', bounds_error=False, fill_value="extrapolate")
+            interpolation_function_right = interp1d(axial_strain_matrix[i, minimum_argment[0]:], axial_stress_matrix[i, minimum_argment[0]:], kind='linear', bounds_error=False, fill_value="extrapolate")
+            g_tan_interp_left = interp1d(axial_strain_matrix[i, :maximum_argment[0]], g_tan_matrix[i, :maximum_argment[0]], kind='linear', bounds_error=False, fill_value="extrapolate")
+            g_tan_interp_right = interp1d(axial_strain_matrix[i, minimum_argment[0]:], g_tan_matrix[i, minimum_argment[0]:], kind='linear', bounds_error=False, fill_value="extrapolate")
+            constant_interval_strain_array = np.linspace(0, maximum_axial_strain, shear_stress_array.size)
+            constant_interval_g_tan_array = np.zeros_like(constant_interval_strain_array)
+            for j, value in enumerate(constant_interval_strain_array):
+                if value <= axial_strain_matrix[i, maximum_argment[0]]:
+                    constant_interval_stress_array[j] = interpolation_function_left(value)
+                    constant_interval_g_tan_array[j] = g_tan_interp_left(value)
+                else:
+                    constant_interval_stress_array[j] = interpolation_function_right(value)
+                    constant_interval_g_tan_array[j] = g_tan_interp_right(value)
+            axial_strain_matrix[i, :] = constant_interval_strain_array
+            axial_stress_matrix[i, :] = constant_interval_stress_array
+            g_tan_matrix[i, :] = constant_interval_g_tan_array
 
-        neutral_axis_array[step] = z_neutral
-        strain_arrays[:, step] = strain_profile
-        stress_arrays[:, step] = stress_profile
+    # Probability distribution of fiber misalignment from measured data (histogram)
+    flatten_orientation_profile = orientation_profile.ravel()
+    probability, _ = np.histogram(flatten_orientation_profile,
+                                  bins=int(maximum_fiber_misalignment/fiber_misalignment_step_size),
+                                  density=True, range=(0, maximum_fiber_misalignment))
+    probability = probability * fiber_misalignment_step_size
+    total_probability = np.sum(probability)
+    if total_probability < 0.999:
+        raise ValueError(f"The range of fiber misalignment is too small. Total probability is {total_probability} less than 1.0.\nConsider using another profile.")
 
-        moment = simpson(stress_profile * z_array, x=z_array) * b
-        moment_array[step] = moment
+    # Superposition (ε-space) using measured probability weights
+    superposition_axial_stress_array = np.zeros(axial_stress_matrix.shape[1])
+    compliance_sum = np.zeros(axial_stress_matrix.shape[1])
+    for i in range(1, len(misalignment_array)):
+        superposition_axial_stress_array += axial_stress_matrix[i, :] * probability[i-1]
+        compliance_sum += probability[i-1] / g_tan_matrix[i, :]
+    axial_strain_array = np.linspace(0, maximum_axial_strain, shear_stress_array.size)
 
-    # Calculate reaction force and bending stress based on mode
-    if bending_mode == '3-point':
-        reaction_force = 4 * moment_array / L
-        jis_bending_stress = 3 * reaction_force * L / (2 * b * h**2)
-        jis_bending_strain = 6 * bending_disp * h / L**2
-    else:  # 4-point
-        a = L * (1 - load_span_ratio) / 2
-        reaction_force = 2 * moment_array / a
-        jis_bending_stress = 6 * moment_array / (b * h**2)
-        jis_bending_strain = curvature_coeff * bending_disp * h / 2
+    # Expected G_tan in ε-space (probability-weighted harmonic mean)
+    expected_g_tan_array = 1.0 / compliance_sum
 
-    # Find maximum bending stress (flexural strength)
-    max_stress_idx = np.argmax(jis_bending_stress)
-    flexural_strength = jis_bending_stress[max_stress_idx]
-    strain_at_max = jis_bending_strain[max_stress_idx]
+    compression_strength = np.max(superposition_axial_stress_array)
+    ultimate_strain = axial_strain_array[np.argmax(superposition_axial_stress_array)]
+    logger.info(f"Compression strength (profile): σ_c={compression_strength:.2f} MPa, ε_ult={ultimate_strain:.4f}")
 
-    return BendingAnalysisResult(
-        h=h,
-        L=L,
-        b=b,
-        displacement=bending_disp,
-        moment=moment_array,
-        reaction_force=reaction_force,
-        neutral_axis=neutral_axis_array,
-        z_array=z_array,
-        strain_arrays=strain_arrays,
-        stress_arrays=stress_arrays,
-        jis_bending_strain=jis_bending_strain,
-        jis_bending_stress=jis_bending_stress,
-        flexural_strength=flexural_strength,
-        strain_at_flexural_strength=strain_at_max,
-    )
+    # Tangent kink width: max(σ_x - E[G_tan]) determines the tangent condition
+    diff_array = superposition_axial_stress_array - expected_g_tan_array
+    tangent_index = np.argmax(diff_array)
+    max_diff = diff_array[tangent_index]
+    if max_diff <= 0:
+        raise ValueError("σ_x never exceeds E[G_tan] — no valid kink width.")
+
+    tangent_kink_width = fiber_diameter * np.sqrt(coefficient / max_diff)
+    tangent_strain = axial_strain_array[tangent_index]
+    tangent_stress = superposition_axial_stress_array[tangent_index]
+    critical_stress_array = expected_g_tan_array + coefficient * (fiber_diameter / tangent_kink_width) ** 2
+
+    logger.info(f"Tangent kink width (profile): w={tangent_kink_width:.6f}, "
+                f"tangent at ε_x={tangent_strain:.6f}, σ_x={tangent_stress:.2f} MPa")
+
+    return {
+        "tangent_kink_width": tangent_kink_width,
+        "tangent_strain": tangent_strain,
+        "tangent_stress": tangent_stress,
+        "compression_strength": compression_strength,
+        "ultimate_strain": ultimate_strain,
+        "axial_stress_array": superposition_axial_stress_array,
+        "axial_strain_array": axial_strain_array,
+        "expected_g_tan_array": expected_g_tan_array,
+        "critical_stress_array": critical_stress_array,
+    }
