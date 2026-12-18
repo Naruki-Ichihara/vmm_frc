@@ -1,7 +1,6 @@
 # This repository has moved
 
-Development continues at
-**[Naruki-Ichihara/structure-tensor-gui](https://github.com/Naruki-Ichihara/structure-tensor-gui)**.
+Development continues at [inspection](https://github.com/Naruki-Ichihara/inspection).
 
 This repository (formerly `axial_compressive_strength_calculator`, then `vmm_frc`) is kept
 as a read-only archive. Its final commit is the last state of the project under the
